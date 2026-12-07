@@ -2018,6 +2018,26 @@ class BackupTestHelper:
         with open(binlog_path, "rb") as f:
             return f.read(4) == b"\xfdbin"
 
+    def _binlog_replay_mysql_cmd(self) -> list[str]:
+        """``mysql`` client command that reads ``mysqlbinlog`` output on stdin.
+
+        On 8.4.x servers, CREATE TABLE ... SELECT is binlogged as
+        ``CREATE TABLE ... START TRANSACTION`` followed by row events. The 8.4
+        ``mysql`` client sends comments to the server by default
+        (``--comments``), so the ``/*!*/`` that ``mysqlbinlog`` writes after it
+        reaches the server, which rejects it with ERROR 3977 ("Only BINLOG
+        INSERT, COMMIT and ROLLBACK statements are allowed after CREATE TABLE
+        with START TRANSACTION statement"); upstream Bug #117530. Replaying with
+        ``--skip-comments`` avoids it. 9.7 servers accept the same output, so
+        the option is only added for 8.4.x.
+        """
+        if not self.server_version_normalized:
+            self.server_version, self.server_version_normalized = self.get_mysql_version()
+        cmd = [os.path.join(self.mysqldir, "bin/mysql"), "-uroot", f"-S{self.socket_path}"]
+        if 80400 <= self.server_version_normalized < 80500:
+            cmd.append("--skip-comments")
+        return cmd
+
     def _apply_binlog_since_backup(self, full_target: str, data_orig: str) -> bool:
         """Replay binlog events written after the backup onto the restored server.
 
@@ -2074,7 +2094,7 @@ class BackupTestHelper:
             stdout=subprocess.PIPE,
         )
         mysql = subprocess.Popen(
-            [os.path.join(self.mysqldir, "bin/mysql"), "-uroot", f"-S{self.socket_path}"],
+            self._binlog_replay_mysql_cmd(),
             stdin=mysqlbinlog.stdout,
         )
         mysqlbinlog.stdout.close()
@@ -3192,11 +3212,7 @@ class BackupTestHelper:
                     stdout=subprocess.PIPE,
                 )
                 mysql = subprocess.Popen(
-                    [
-                        os.path.join(self.mysqldir, "bin/mysql"),
-                        "-uroot",
-                        f"-S{self.socket_path}",
-                    ],
+                    self._binlog_replay_mysql_cmd(),
                     stdin=mysqlbinlog.stdout,
                 )
                 mysqlbinlog.stdout.close()

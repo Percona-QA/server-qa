@@ -89,6 +89,9 @@ USE_RR = os.environ.get("USE_RR", "0") == "1"
 # When disabled, the --core-file flag is omitted from all mysqld and xtrabackup commands.
 ENABLE_CORE_DUMP = os.environ.get("ENABLE_CORE_DUMP", "0") == "1"
 CORE_FILE_OPT = "--core-file" if ENABLE_CORE_DUMP else ""
+# Keep each test's backup directory (backups + moved-aside original datadir)
+# after the test for debugging; by default cleanup() removes it to save disk.
+KEEP_BACKUPS = os.environ.get("KEEP_BACKUPS", "0") == "1"
 
 # KMIP Configurations
 KMIP_CONFIGS = {
@@ -2002,6 +2005,39 @@ class BackupTestHelper:
             f.write("ROWS TABLE\n")
             f.writelines(f"{r}\n" for r in rows)
 
+    @staticmethod
+    def _binlog_is_encrypted(binlog_path: str) -> bool:
+        """Whether a binlog file is encrypted (``binlog_encryption=ON`` when written).
+
+        Decided from the file itself, not from the current server options: a
+        test can drop ``--binlog-encryption`` from ``mysqld_options`` while the
+        running server still writes encrypted binlogs. Encrypted binlogs start
+        with the magic ``\\xfdbin``, plain ones with ``\\xfebin``; ``mysqlbinlog``
+        cannot read encrypted files directly.
+        """
+        with open(binlog_path, "rb") as f:
+            return f.read(4) == b"\xfdbin"
+
+    def _binlog_replay_mysql_cmd(self) -> list[str]:
+        """``mysql`` client command that reads ``mysqlbinlog`` output on stdin.
+
+        On 8.4.x servers, CREATE TABLE ... SELECT is binlogged as
+        ``CREATE TABLE ... START TRANSACTION`` followed by row events. The 8.4
+        ``mysql`` client sends comments to the server by default
+        (``--comments``), so the ``/*!*/`` that ``mysqlbinlog`` writes after it
+        reaches the server, which rejects it with ERROR 3977 ("Only BINLOG
+        INSERT, COMMIT and ROLLBACK statements are allowed after CREATE TABLE
+        with START TRANSACTION statement"); upstream Bug #117530. Replaying with
+        ``--skip-comments`` avoids it. 9.7 servers accept the same output, so
+        the option is only added for 8.4.x.
+        """
+        if not self.server_version_normalized:
+            self.server_version, self.server_version_normalized = self.get_mysql_version()
+        cmd = [os.path.join(self.mysqldir, "bin/mysql"), "-uroot", f"-S{self.socket_path}"]
+        if 80400 <= self.server_version_normalized < 80500:
+            cmd.append("--skip-comments")
+        return cmd
+
     def _apply_binlog_since_backup(self, full_target: str, data_orig: str) -> bool:
         """Replay binlog events written after the backup onto the restored server.
 
@@ -2048,6 +2084,9 @@ class BackupTestHelper:
             pytest.fail(f"ERR: No binlog file name in {binlog_info_file}, cannot apply binlog to restored data")
         if not os.path.exists(binlog_path):
             pytest.fail(f"ERR: Binlog file {binlog_path} not found, cannot apply binlog to restored data")
+        if self._binlog_is_encrypted(binlog_path):
+            print(f"Binlog {xb_binlog_file} is encrypted, mysqlbinlog cannot read it: binlog not applied")
+            return False
 
         print(f"Applying binlog to restored data starting from {xb_binlog_file}, {xb_binlog_pos}")
         mysqlbinlog = subprocess.Popen(
@@ -2055,7 +2094,7 @@ class BackupTestHelper:
             stdout=subprocess.PIPE,
         )
         mysql = subprocess.Popen(
-            [os.path.join(self.mysqldir, "bin/mysql"), "-uroot", f"-S{self.socket_path}"],
+            self._binlog_replay_mysql_cmd(),
             stdin=mysqlbinlog.stdout,
         )
         mysqlbinlog.stdout.close()
@@ -3155,9 +3194,15 @@ class BackupTestHelper:
                 xb_binlog_file = parts[0] if parts else ""
                 xb_binlog_pos = parts[1] if len(parts) > 1 else ""
             print(f"Xtrabackup binlog position: {xb_binlog_file}, {xb_binlog_pos}")
-            print(f"Applying binlog to restored data starting from {xb_binlog_file}, {xb_binlog_pos}")
             binlog_path = os.path.join(data_orig, xb_binlog_file)
-            if os.path.exists(binlog_path):
+            binlog_encrypted = os.path.exists(binlog_path) and self._binlog_is_encrypted(binlog_path)
+            if binlog_encrypted:
+                print(
+                    f"Binlog {xb_binlog_file} is encrypted, mysqlbinlog cannot read it: "
+                    "binlog not applied, data not compared"
+                )
+            elif os.path.exists(binlog_path):
+                print(f"Applying binlog to restored data starting from {xb_binlog_file}, {xb_binlog_pos}")
                 mysqlbinlog = subprocess.Popen(
                     [
                         os.path.join(self.mysqldir, "bin/mysqlbinlog"),
@@ -3167,11 +3212,7 @@ class BackupTestHelper:
                     stdout=subprocess.PIPE,
                 )
                 mysql = subprocess.Popen(
-                    [
-                        os.path.join(self.mysqldir, "bin/mysql"),
-                        "-uroot",
-                        f"-S{self.socket_path}",
-                    ],
+                    self._binlog_replay_mysql_cmd(),
                     stdin=mysqlbinlog.stdout,
                 )
                 mysqlbinlog.stdout.close()
@@ -3184,17 +3225,18 @@ class BackupTestHelper:
                         "ERR: The binlog could not be applied to the restored data "
                         f"(mysqlbinlog exit code {mysqlbinlog.returncode}, mysql exit code {mysql.returncode})"
                     )
-            time.sleep(5)
-            print("Collecting table count after restore")
-            res_data = self.count_rows()
-            if orig_data != res_data:
-                print("ERR: Data changed after restore.")
-                print("Original data:")
-                print(orig_data)
-                print("Restored data:")
-                print(res_data)
-                pytest.fail("Data mismatch after restore")
-            print("Data is the same before and after restore: Pass")
+            if not binlog_encrypted:
+                time.sleep(5)
+                print("Collecting table count after restore")
+                res_data = self.count_rows()
+                if orig_data != res_data:
+                    print("ERR: Data changed after restore.")
+                    print("Original data:")
+                    print(orig_data)
+                    print("Restored data:")
+                    print(res_data)
+                    pytest.fail("Data mismatch after restore")
+                print("Data is the same before and after restore: Pass")
         else:
             print("Binlog applying skipped, ignore differences between actual data and restored data")
 
@@ -3841,6 +3883,17 @@ class BackupTestHelper:
                         print(f"..Removed {path}")
         except OSError:
             pass
+
+        # The test's backup directory holds the last full/incremental backups
+        # and the moved-aside original datadir (data_orig_*), each about the
+        # size of the datadir. Left behind by every test, they filled the 30G
+        # CI agents mid-suite (ENOSPC). Logs are in logdir and are kept.
+        if os.path.isdir(self.backup_dir):
+            if KEEP_BACKUPS:
+                print(f"=>Keeping backup directory (KEEP_BACKUPS=1): {self.backup_dir}")
+            else:
+                print(f"=>Removing backup directory: {self.backup_dir}")
+                shutil.rmtree(self.backup_dir, ignore_errors=True)
 
         # Sweep any leftover component-keyring manifest + config files. Covers
         # all four cnf variants (file/vault/kmip/kms), strictly more thorough

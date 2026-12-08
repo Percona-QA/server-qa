@@ -74,6 +74,12 @@
 
    When `ENABLE_CORE_DUMP` is unset or not `1`, the tests omit `--core-file` from all `mysqld` and `xtrabackup` commands. This applies to all Python test suites in this directory (`inc_backup_load_tests.py`, `innodb_myrocks_backup_tests.py`, `replication_backup_tests.py`).
 
+   **Optional:** At the end of each test, cleanup removes the test's backup directory (`dbbackup_<test>_<timestamp>`: the last full/incremental backups and the moved-aside original datadir), so a full suite run does not fill the disk. Logs (`backuplogs_*`) are always kept. To keep the backup directories for debugging, set:
+
+   ```bash
+   export KEEP_BACKUPS=1
+   ```
+
 2. **Run from the `pxb` directory** so that `test_helper` and `kmip_helper` can be imported:
 
    ```bash

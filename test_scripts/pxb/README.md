@@ -44,6 +44,11 @@
     - [Run a specific test suite](#run-a-specific-test-suite-3)
     - [Run all tests](#run-all-tests-3)
   - [Test reference — upgrade\_backup\_tests.py](#test-reference--upgrade_backup_testspy)
+- [xbstream\_fifo\_tests.py — xbstream FIFO data sink tests](#xbstream_fifo_testspy--xbstream-fifo-data-sink-tests)
+  - [Additional prerequisites](#additional-prerequisites-2)
+  - [Additional environment variables](#additional-environment-variables-3)
+  - [How to run tests](#how-to-run-tests-4)
+  - [Test reference — xbstream\_fifo\_tests.py](#test-reference--xbstream_fifo_testspy)
 
 ---
 
@@ -592,7 +597,7 @@ python pxb_option_tests.py History_tests
 python pxb_option_tests.py Free_memory_pct_tests
 ```
 
-The `__main__` path uses `sys.exit(pytest.main(...))` so the process exit code matches the test result (needed when CI runs `python pxb_option_tests.py <suite>`). The other PXB suites still call `pytest.main()` without propagating the code.
+The `__main__` path uses `sys.exit(pytest.main(...))` so the process exit code matches the test result (needed when CI runs `python pxb_option_tests.py <suite>`). `xbstream_fifo_tests.py` does the same; the other PXB suites still call `pytest.main()` without propagating the code.
 
 `test_incremental_option_aliases`, `test_history_on_other_server` and `test_use_free_memory_pct_sizing` (debug builds) start a second server on `MYSQL_PORT + 51` / `MYSQL_PORT + 50` (`MYSQL_PORT` defaults to 21000).
 
@@ -905,3 +910,84 @@ python upgrade_backup_tests.py All
 | `test_upgrade_full_backup` | 1. full backup with previous PXB → prepare/restore with current PXB | Plain `--log-bin=binlog` server options; sysbench load runs in background |
 | `test_upgrade_inc_backup`  | 1. full + inc with previous PXB → prepare/restore with current PXB; 2. full with previous PXB + inc with current PXB → prepare/restore with current PXB | Two scenarios run sequentially against the same primary; sysbench load on each |
 | `test_upgrade_backup_encrypt` | 1. full prev → prepare/restore current; 2. full + inc prev → prepare/restore current; 3. full prev + inc current → prepare/restore current | Auto-detects server type (PS / MS / 5.7) and applies matching keyring + encryption options; uses `--keyring_file_data=<MYSQLDIR>/keyring` and per-binary `--xtrabackup-plugin-dir` for both PXB binaries |
+
+---
+
+## xbstream_fifo_tests.py — xbstream FIFO data sink tests
+
+Tests in `xbstream_fifo_tests.py` take backups under load and stream them to S3 storage through the xbstream **FIFO data sink** (PXB >= 8.0.33-28): `xtrabackup --backup --stream=xbstream` writes to `FIFO_STREAMS` named pipes that `xbcloud put` reads in parallel, and `xbcloud get` writes named pipes that `xbstream -x` reads. Each test then decrypts/decompresses if needed, prepares (full + incremental chain), restores over the primary, replays the binlog written after the backup and compares every table (`CHECK TABLE`, `COUNT(*)`, `CHECKSUM TABLE`) with the server before the restore.
+
+This is a Python rewrite of `xbstream_fifo_test.sh` (now in `old/`). The FIFO steps are `take_backup(backup_type="fifo", cloud_params=...)` in `test_helper.py` (`_fifo_upload` / `_fifo_download`); `full_only=True` takes and restores a full backup without incrementals. The PXB version handling of `pxb_helper.sh` (`--check-tables` on prepare from PXB 8.4.0-6) is already in `test_helper.py`. The S3 server is a local **SeaweedFS** container, started by the module like the bash script did (credentials `admin`/`password`, bucket `my-bucket`), and stopped after the last test if the module started it.
+
+### Additional prerequisites
+
+In addition to the [common prerequisites](#common-prerequisites):
+
+- PXB 8.0.33-28 or later (the whole module is skipped when `xtrabackup --help` has no `--fifo-streams`).
+- **Docker**, usable without `sudo`, for the SeaweedFS container (and the `pykmip` KMIP container).
+- **pstress** (default load tool) or **sysbench**. `test_fifo_partitioned_tables_backup` always uses pstress.
+
+### Additional environment variables
+
+```bash
+export TEST_BASE_DIR=$HOME/xbstream_fifo_tests
+export LOAD_TOOL=pstress                 # or sysbench (10 tables x 1000 rows)
+export LOAD_TOOL_DIR=$HOME/lab/pstress/src
+```
+
+Optional:
+
+```bash
+export FIFO_STREAMS=30          # named pipes per backup/download (default 30, as in the bash script)
+export FIFO_PARALLEL=64         # xtrabackup --parallel and xbstream -x --parallel (default 64)
+export FIFO_WAIT_TIMEOUT=600    # seconds to wait for xtrabackup/xbstream after xbcloud exits
+export SEAWEEDFS_PORT=9000      # host port of the SeaweedFS S3 gateway
+export SEAWEEDFS_DIR=$HOME/seaweedfs      # data dir and s3.json of a newly created container
+export SEAWEEDFS_IMAGE=chrislusf/seaweedfs:latest
+export FIFO_S3_BUCKET=my-bucket
+export KEEP_SEAWEEDFS=1         # leave the container running after the tests
+```
+
+For the KMIP tests, the vault types come from `KMIP_CONFIGS` in `test_helper.py` (currently `pykmip`, `fortanix`); Fortanix variants need `FORTANIX_EMAIL` and `FORTANIX_PASSWORD`, as in `inc_backup_load_tests.py`. The bash script also ran a `hashicorp` variant; it is not enabled yet because `kmip_helper.py` cannot start HashiCorp Vault KMIP correctly yet (it runs the Python setup script with `bash` and passes no license).
+
+<a id="how-to-run-tests-4"></a>
+### How to run tests
+
+```bash
+cd $QASCRIPTS/test_scripts/pxb
+pytest xbstream_fifo_tests.py -v -s                                    # all tests
+pytest xbstream_fifo_tests.py -v -s -k test_fifo_incremental_backup    # one test
+pytest xbstream_fifo_tests.py -v -s -k "test_fifo_kmip_backup[pykmip]" # one KMIP vault type
+pytest xbstream_fifo_tests.py --collect-only -q                        # list node ids
+```
+
+Suites via the script CLI (exit code follows the result):
+
+```bash
+python xbstream_fifo_tests.py Full_backup_tests
+python xbstream_fifo_tests.py Incremental_backup_tests
+python xbstream_fifo_tests.py Keyring_encryption_tests
+python xbstream_fifo_tests.py All
+python xbstream_fifo_tests.py -v Full_backup_tests Incremental_backup_tests   # verbose, several suites
+```
+
+| Suite | Tests |
+|-------|-------|
+| `Full_backup_tests` | `test_fifo_full_backup`, `test_fifo_compressed_backup`, `test_fifo_encrypted_backup` |
+| `Incremental_backup_tests` | `test_fifo_incremental_backup`, `test_fifo_partitioned_tables_backup` |
+| `Keyring_encryption_tests` | `test_fifo_keyring_file_backup`, `test_fifo_kmip_backup` |
+| `All` | *(all tests)* |
+
+### Test reference — xbstream_fifo_tests.py
+
+| Test | Bash test | Notes |
+|------|-----------|-------|
+| `test_fifo_full_backup` | 1 | Full backup only, under load |
+| `test_fifo_incremental_backup` | 2 | Full + incremental backups while the load runs (each one uploaded, downloaded and deleted through FIFO streams) |
+| `test_fifo_compressed_backup` | 3 | Full backup with `--compress=zstd --compress-zstd-level=19 --compress-threads=10` |
+| `test_fifo_partitioned_tables_backup` | 4 | pstress `--only-partition-tables` load, full + incremental backups; always pstress |
+| `test_fifo_keyring_file_backup` | 5 | Encrypted server with the `keyring_file` component (`run_keyring_component_backup`); skipped on 5.7 |
+| `test_fifo_kmip_backup` | 6, 6.5 | Param: one id per vault in `KMIP_CONFIGS` (e.g. `[pykmip]`, `[fortanix]`), `keyring_kmip` component (`run_kmip_component_backup`); skipped on 5.7 and MS; Fortanix needs `FORTANIX_EMAIL`, `FORTANIX_PASSWORD` |
+| `test_fifo_encrypted_backup` | 7 | Full backup with `--encrypt=AES256` (key: `ENCRYPT_KEY`), decrypted after download |
+
+Differences from the bash script: every test starts its own server and data instead of reusing the previous test's restored datadir; restores are verified (the bash script only checked that the server started); the number of incremental backups follows the load duration, as in the other suites, instead of a fixed three; and `test_fifo_encrypted_backup` runs against a server without a keyring.

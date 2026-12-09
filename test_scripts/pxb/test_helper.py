@@ -138,6 +138,15 @@ S3_SCOPED_PREFIX = os.environ.get("S3_SCOPED_PREFIX", "")
 # against MinIO either way); passing it explicitly makes the signed request
 # independent of that curl-version behavior.
 S3_EMPTY_PAYLOAD_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+# xbstream FIFO data sink (PXB >= 8.0.33-28), used by take_backup(backup_type="fifo").
+# FIFO_STREAMS named pipes carry the stream between xtrabackup, xbcloud and
+# xbstream; the value must be the same on both sides of each pipe.
+FIFO_STREAMS = int(os.environ.get("FIFO_STREAMS", "30"))
+# --parallel for "xbstream -x" when it extracts a FIFO download.
+FIFO_PARALLEL = int(os.environ.get("FIFO_PARALLEL", "64"))
+# Seconds to wait for the second process of a FIFO pair (xtrabackup after
+# xbcloud put, xbstream after xbcloud get) once the first has exited.
+FIFO_WAIT_TIMEOUT = int(os.environ.get("FIFO_WAIT_TIMEOUT", "600"))
 INSTALL_TYPE = os.environ.get("INSTALL_TYPE", "tarball")  # tarball or package
 ROCKSDB = os.environ.get("ROCKSDB", "enabled")  # enabled or disabled
 BACKUP_USER = os.environ.get("BACKUP_USER", "root")
@@ -559,6 +568,8 @@ class BackupTestHelper:
         self.backup_params: str = ""
         self.prepare_params: str = ""
         self.restore_params: str = ""
+        # Number of named pipes for backup_type="fifo" (see FIFO_STREAMS).
+        self.fifo_streams: int = FIFO_STREAMS
         self.kmip_helper: KMIPHelper | None = None
 
         # KMS configuration
@@ -597,6 +608,11 @@ class BackupTestHelper:
     @mysqld_options.setter
     def mysqld_options(self, value: str) -> None:
         self.primary.mysqld_options = value
+
+    @property
+    def fifo_dir(self) -> str:
+        """Directory for the named pipes of backup_type="fifo" (inside ``backup_dir``)."""
+        return os.path.join(self.backup_dir, "fifo")
 
     def _xtrabackup_cmd_prefix(self) -> list[str]:
         """Return command prefix for xtrabackup; prepend 'rr' when USE_RR=1."""
@@ -1551,6 +1567,112 @@ class BackupTestHelper:
         else:
             print(f"..{label[:1].upper() + label[1:]} was successfully deleted from the cloud.\n  Logs available at: {delete_log}")
 
+    def _fifo_params(self) -> list[str]:
+        """``--fifo-streams``/``--fifo-dir`` options, the same for xtrabackup, xbcloud and xbstream."""
+        return [f"--fifo-streams={self.fifo_streams}", f"--fifo-dir={self.fifo_dir}"]
+
+    def _reset_fifo_dir(self) -> None:
+        """Empty ``fifo_dir`` so named pipes left by an earlier (failed) step are not reused."""
+        if os.path.exists(self.fifo_dir):
+            shutil.rmtree(self.fifo_dir)
+        os.makedirs(self.fifo_dir)
+
+    @staticmethod
+    def _wait_fifo_peer(proc: subprocess.Popen) -> int | None:
+        """Wait up to FIFO_WAIT_TIMEOUT for the other process of a FIFO pair; kill it and return None on timeout."""
+        try:
+            return proc.wait(timeout=FIFO_WAIT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            return None
+
+    @staticmethod
+    def _log_contains(log_file: str, text: str) -> bool:
+        try:
+            with open(log_file, encoding="utf-8", errors="replace") as f:
+                return text in f.read()
+        except OSError:
+            return False
+
+    def _fifo_upload(
+        self, xb_cmd: list[str], cloud_params: str, name: str, label: str, backup_log: str, upload_log: str
+    ) -> None:
+        """Back up through the xbstream FIFO data sink and upload it with ``xbcloud put`` as ``name``.
+
+        FIFO counterpart of :meth:`_cloud_upload`: instead of a pipe, xtrabackup
+        writes the stream to ``fifo_streams`` named pipes in ``fifo_dir`` and
+        ``xbcloud put`` reads them in parallel. As in xbstream_fifo_test.sh,
+        xtrabackup is started first, in the background. Both exit codes are
+        checked, and an "Upload failed" message in the xbcloud log also fails.
+        """
+        self._reset_fifo_dir()
+        xbcloud = os.path.join(self.xtrabackup_dir, "xbcloud")
+        backup_cmd = xb_cmd + self._fifo_params()
+        put_cmd = [xbcloud, "put"] + cloud_params.split() + self._fifo_params() + [name]
+        with open(backup_log, "w") as blog, open(upload_log, "w") as ulog:
+            blog.write(f"Command: {' '.join(backup_cmd)}\nTime: {datetime.now()}\n")
+            ulog.write(f"Command: {' '.join(put_cmd)}\nTime: {datetime.now()}\n")
+            blog.flush()
+            ulog.flush()
+            xb = subprocess.Popen(backup_cmd, stdout=blog, stderr=subprocess.STDOUT)
+            put = subprocess.Popen(put_cmd, stdout=ulog, stderr=subprocess.STDOUT)
+            put.wait()
+            xb_rc = self._wait_fifo_peer(xb)
+        failed = []
+        if xb_rc is None:
+            failed.append(f"xtrabackup still running {FIFO_WAIT_TIMEOUT}s after xbcloud put exited (killed), log: {backup_log}")
+        elif xb_rc != 0:
+            failed.append(f"xtrabackup exit code {xb_rc}, log: {backup_log}")
+        if put.returncode != 0:
+            failed.append(f"xbcloud put exit code {put.returncode}, log: {upload_log}")
+        elif self._log_contains(upload_log, "Upload failed"):
+            failed.append(f"xbcloud put reported 'Upload failed', log: {upload_log}")
+        if failed:
+            pytest.fail(f"ERR: FIFO backup and upload of {label} failed:\n  " + "\n  ".join(failed))
+        print(f"..{label[:1].upper() + label[1:]} was successfully created and uploaded through "
+              f"{self.fifo_streams} FIFO streams as {name}.\n"
+              f"  Logs available at: {backup_log} and {upload_log}")
+
+    def _fifo_download(
+        self, cloud_params: str, name: str, target_dir: str, label: str, download_log: str, stream_log: str
+    ) -> None:
+        """Download ``name`` with ``xbcloud get`` through FIFO streams and extract it into ``target_dir``.
+
+        FIFO counterpart of :meth:`_cloud_download`. As in the bash script,
+        ``xbstream -x`` is started first, in the background, reading the
+        named pipes that ``xbcloud get`` writes.
+        """
+        print(f"=>Downloading {label} through {self.fifo_streams} FIFO streams")
+        self._reset_fifo_dir()
+        os.makedirs(target_dir, exist_ok=True)
+        xbcloud = os.path.join(self.xtrabackup_dir, "xbcloud")
+        xbstream = os.path.join(self.xtrabackup_dir, "xbstream")
+        xbs_cmd = [xbstream, "-xv", "-C", target_dir] + self._fifo_params() + [f"--parallel={FIFO_PARALLEL}"]
+        get_cmd = [xbcloud, "get"] + cloud_params.split() + self._fifo_params() + [name]
+        with open(download_log, "w") as dlog, open(stream_log, "w") as slog:
+            dlog.write(f"Command: {' '.join(get_cmd)}\nTime: {datetime.now()}\n")
+            slog.write(f"Command: {' '.join(xbs_cmd)}\nTime: {datetime.now()}\n")
+            dlog.flush()
+            slog.flush()
+            xbs = subprocess.Popen(xbs_cmd, stdout=slog, stderr=subprocess.STDOUT)
+            get = subprocess.Popen(get_cmd, stdout=dlog, stderr=subprocess.STDOUT)
+            get.wait()
+            xbs_rc = self._wait_fifo_peer(xbs)
+        failed = []
+        if get.returncode != 0:
+            failed.append(f"xbcloud get exit code {get.returncode}, log: {download_log}")
+        elif self._log_contains(download_log, "Download failed"):
+            failed.append(f"xbcloud get reported 'Download failed', log: {download_log}")
+        if xbs_rc is None:
+            failed.append(f"xbstream still running {FIFO_WAIT_TIMEOUT}s after xbcloud get exited (killed), log: {stream_log}")
+        elif xbs_rc != 0:
+            failed.append(f"xbstream exit code {xbs_rc}, log: {stream_log}")
+        if failed:
+            pytest.fail(f"ERR: FIFO download of {label} failed:\n  " + "\n  ".join(failed))
+        print(f"..{label[:1].upper() + label[1:]} was successfully downloaded at: {target_dir}\n"
+              f"  Logs available at: {download_log} and {stream_log}")
+
     def take_backup(
         self,
         backup_type: str = "",
@@ -1560,12 +1682,16 @@ class BackupTestHelper:
         cloud_name: str | None = None,
         upload_only: bool = False,
         log_file: str | None = None,
+        full_only: bool = False,
     ):
         """Take incremental backup with full/inc/prepare/restore cycle.
 
         Args:
-            backup_type: "" (normal), "stream", "tar", or "cloud".
-            cloud_params: xbcloud options (used when backup_type="cloud").
+            backup_type: "" (normal), "stream", "tar", "cloud" or "fifo".
+                "fifo" is "cloud" through the xbstream FIFO data sink:
+                xtrabackup/xbcloud/xbstream exchange the stream through
+                ``fifo_streams`` named pipes in ``fifo_dir`` instead of a pipe.
+            cloud_params: xbcloud options (used when backup_type is "cloud" or "fifo").
             single_incremental: when True, take exactly one incremental then stop.
             databases: list of databases to verify (default ["test"]).
             cloud_name: remote name for the full cloud backup. Default
@@ -1578,9 +1704,13 @@ class BackupTestHelper:
                 cannot use.
             log_file: log for the full backup. Default is a timestamped file
                 under ``logdir``. Later steps in this method keep their own logs.
+            full_only: take, prepare and restore the full backup only, with no
+                incremental backups.
         """
-        if upload_only and backup_type != "cloud":
-            pytest.fail("upload_only requires backup_type='cloud'")
+        if upload_only and backup_type not in ("cloud", "fifo"):
+            pytest.fail("upload_only requires backup_type='cloud' or 'fifo'")
+        if full_only and single_incremental:
+            pytest.fail("full_only and single_incremental cannot be used together")
         if upload_only and not cloud_name:
             pytest.fail("upload_only requires cloud_name")
         if databases is None:
@@ -1591,11 +1721,14 @@ class BackupTestHelper:
         os.makedirs(self.backup_dir)
 
         log_date = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # "fifo" uploads/downloads like "cloud", through named pipes.
+        upload = self._fifo_upload if backup_type == "fifo" else self._cloud_upload
+        download = self._fifo_download if backup_type == "fifo" else self._cloud_download
 
         # --- Full backup ---
-        print("=>Taking full backup and uploading it" if backup_type == "cloud" else "=>Taking full backup")
+        print("=>Taking full backup and uploading it" if backup_type in ("cloud", "fifo") else "=>Taking full backup")
         full_target = os.path.join(self.backup_dir, "full")
-        if backup_type in ("stream", "cloud"):
+        if backup_type in ("stream", "cloud", "fifo"):
             os.makedirs(full_target, exist_ok=True)
             xb_cmd = self._xtrabackup_cmd_prefix() + [
                 "--no-defaults", f"--user={self.backup_user}", "--password=",
@@ -1605,13 +1738,13 @@ class BackupTestHelper:
             ] + self.backup_params.split()
 
             full_log = log_file or os.path.join(self.logdir, f"full_backup_{log_date}_log")
-            if backup_type == "cloud":
+            if backup_type in ("cloud", "fifo"):
                 full_cloud_name = cloud_name or f"full_{log_date}"
-                self._cloud_upload(xb_cmd, cloud_params, full_cloud_name, "full backup", full_log,
+                upload(xb_cmd, cloud_params, full_cloud_name, "full backup", full_log,
                                    self._cloud_log("upload", full_log))
                 if upload_only:
                     return
-                self._cloud_download(cloud_params, full_cloud_name, full_target, "full backup",
+                download(cloud_params, full_cloud_name, full_target, "full backup",
                                      self._cloud_log("download", full_log),
                                      self._cloud_log("download_stream", full_log))
                 self._decrypt_decompress(full_target, self.backup_params)
@@ -1658,8 +1791,10 @@ class BackupTestHelper:
 
         # --- Incremental backups ---
         inc_num = 1
-        if single_incremental:
-            if backup_type in ("stream", "cloud"):
+        if full_only:
+            print("..Full backup only: no incremental backups")
+        elif single_incremental:
+            if backup_type in ("stream", "cloud", "fifo"):
                 inc_target = os.path.join(self.backup_dir, "inc1")
                 os.makedirs(inc_target, exist_ok=True)
                 base_dir = full_target
@@ -1672,12 +1807,12 @@ class BackupTestHelper:
                 ] + self.backup_params.split()
 
                 log_file = os.path.join(self.logdir, f"inc1_backup_{log_date}_log")
-                if backup_type == "cloud":
+                if backup_type in ("cloud", "fifo"):
                     inc_cloud_name = f"inc1_{log_date}"
                     print("=>Taking incremental backup: 1 and uploading it")
-                    self._cloud_upload(xb_cmd, cloud_params, inc_cloud_name, "incremental backup 1", log_file,
+                    upload(xb_cmd, cloud_params, inc_cloud_name, "incremental backup 1", log_file,
                                        self._cloud_log("upload", log_file))
-                    self._cloud_download(cloud_params, inc_cloud_name, inc_target, "incremental backup 1",
+                    download(cloud_params, inc_cloud_name, inc_target, "incremental backup 1",
                                          self._cloud_log("download", log_file),
                                          self._cloud_log("download_stream", log_file))
                     self._decrypt_decompress(inc_target, self.backup_params)
@@ -1733,7 +1868,7 @@ class BackupTestHelper:
                 base_dir = full_target if inc_num == 1 else os.path.join(self.backup_dir, f"inc{inc_num - 1}")
                 inc_target = os.path.join(self.backup_dir, f"inc{inc_num}")
 
-                if backup_type in ("stream", "cloud"):
+                if backup_type in ("stream", "cloud", "fifo"):
                     os.makedirs(inc_target, exist_ok=True)
                     xb_cmd = self._xtrabackup_cmd_prefix() + [
                         "--no-defaults", f"--user={self.backup_user}", "--password=",
@@ -1744,12 +1879,12 @@ class BackupTestHelper:
                     ] + self.backup_params.split()
 
                     log_file = os.path.join(self.logdir, f"inc{inc_num}_backup_{log_date}_log")
-                    if backup_type == "cloud":
+                    if backup_type in ("cloud", "fifo"):
                         inc_cloud_name = f"inc{inc_num}_{log_date}"
                         label = f"incremental backup {inc_num}"
-                        self._cloud_upload(xb_cmd, cloud_params, inc_cloud_name, label, log_file,
+                        upload(xb_cmd, cloud_params, inc_cloud_name, label, log_file,
                                            self._cloud_log("upload", log_file))
-                        self._cloud_download(cloud_params, inc_cloud_name, inc_target, label,
+                        download(cloud_params, inc_cloud_name, inc_target, label,
                                              self._cloud_log("download", log_file),
                                              self._cloud_log("download_stream", log_file))
                         self._decrypt_decompress(inc_target, self.backup_params)
@@ -1800,9 +1935,14 @@ class BackupTestHelper:
 
 
         # --- Prepare backups ---
+        total_inc = inc_num - 1
         print("=>Preparing full backup")
+        # Only the last prepare of a chain may skip --apply-log-only; with no
+        # incremental backups (full_only, or the load ended before the first
+        # one) that is the full backup itself.
+        apply_log_only = [self.xb_opt("apply-log-only")] if total_inc > 0 else []
         cmd = self._xtrabackup_cmd_prefix() + [
-            "--no-defaults", "--prepare", self.xb_opt("apply-log-only"),
+            "--no-defaults", "--prepare", *apply_log_only,
             f"--target_dir={full_target}",
         ] + self._prepare_args_for_pxb_version(self.prepare_params)
 
@@ -1813,7 +1953,6 @@ class BackupTestHelper:
         else:
             print(f"..Prepare of full backup was successful.\n  Logs available at: {log_file}")
 
-        total_inc = inc_num - 1
         for i in range(1, total_inc + 1):
             print(f"=>Preparing incremental backup: {i}")
             if i == total_inc:
@@ -3332,10 +3471,14 @@ class BackupTestHelper:
         self.take_backup()
         self.check_tables()
 
-    def run_keyring_component_backup(self, page_tracking: bool = False) -> None:
+    def run_keyring_component_backup(
+        self, page_tracking: bool = False, backup_type: str = "", cloud_params: str = ""
+    ) -> None:
         """
         Run backup with keyring_file component (encryption).
         page_tracking: if True, add --page-tracking to backup params.
+        backup_type, cloud_params: passed to take_backup() (e.g. "fifo" with the
+        xbcloud options of the FIFO tests); default is a normal backup.
         """
         if not self.server_version or not self.server_version_normalized:
             self.server_version, self.server_version_normalized = self.get_mysql_version()
@@ -3376,13 +3519,17 @@ class BackupTestHelper:
                 check=True,
             )
         self.run_load(tool_options)
-        self.take_backup()
+        self.take_backup(backup_type=backup_type, cloud_params=cloud_params)
         self.check_tables()
 
-    def run_kmip_component_backup(self, vault_type: str) -> None:
+    def run_kmip_component_backup(
+        self, vault_type: str, backup_type: str = "", cloud_params: str = ""
+    ) -> None:
         """
         Run backup with keyring_kmip component for the given vault type.
         Starts the KMIP server for vault_type, creates manifest and config, then runs backup flow.
+        backup_type, cloud_params: passed to take_backup() (e.g. "fifo" with the
+        xbcloud options of the FIFO tests); default is a normal backup.
         """
         if not self.server_version or not self.server_version_normalized:
             self.server_version, self.server_version_normalized = self.get_mysql_version()
@@ -3426,7 +3573,7 @@ class BackupTestHelper:
 
         self.initialize_db()
         self.run_load(tool_options)
-        self.take_backup()
+        self.take_backup(backup_type=backup_type, cloud_params=cloud_params)
         self.check_tables()
 
     def run_kms_component_backup(self, page_tracking: bool = False) -> None:

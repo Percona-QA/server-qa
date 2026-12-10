@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -1593,6 +1594,31 @@ class BackupTestHelper:
             proc.wait()
             return None
 
+    def _wait_for_fifos(self, proc: subprocess.Popen) -> bool:
+        """Wait until ``proc`` (xtrabackup --backup) has created its named pipes in ``fifo_dir``.
+
+        xtrabackup creates the pipes only after it has connected to the server
+        and initialized the keyring, which can take minutes with a remote KMIP
+        server (Fortanix). ``xbcloud put`` waits only ``--fifo-timeout`` (60 s
+        by default) for the pipes, so it is started once the first pipe
+        exists; it then waits for the others itself. Returns False if
+        ``proc`` exited first, or did not create a pipe within
+        FIFO_WAIT_TIMEOUT (then ``proc`` is killed).
+        """
+        deadline = time.monotonic() + FIFO_WAIT_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                if any(stat.S_ISFIFO(entry.stat().st_mode) for entry in os.scandir(self.fifo_dir)):
+                    return True
+            except OSError:
+                pass
+            if proc.poll() is not None:
+                return False
+            time.sleep(0.2)
+        proc.kill()
+        proc.wait()
+        return False
+
     @staticmethod
     def _log_contains(log_file: str, text: str) -> bool:
         try:
@@ -1608,9 +1634,10 @@ class BackupTestHelper:
 
         FIFO counterpart of :meth:`_cloud_upload`: instead of a pipe, xtrabackup
         writes the stream to ``fifo_streams`` named pipes in ``fifo_dir`` and
-        ``xbcloud put`` reads them in parallel. As in xbstream_fifo_test.sh,
-        xtrabackup is started first, in the background. Both exit codes are
-        checked, and an "Upload failed" message in the xbcloud log also fails.
+        ``xbcloud put`` reads them in parallel. xtrabackup is started first, in
+        the background, and ``xbcloud put`` once xtrabackup has created the
+        pipes (see :meth:`_wait_for_fifos`). Both exit codes are checked, and
+        an "Upload failed" message in the xbcloud log also fails.
         """
         self._reset_fifo_dir()
         xbcloud = os.path.join(self.xtrabackup_dir, "xbcloud")
@@ -1622,17 +1649,26 @@ class BackupTestHelper:
             blog.flush()
             ulog.flush()
             xb = subprocess.Popen(backup_cmd, stdout=blog, stderr=subprocess.STDOUT)
-            put = subprocess.Popen(put_cmd, stdout=ulog, stderr=subprocess.STDOUT)
-            put.wait()
-            xb_rc = self._wait_fifo_peer(xb)
+            put = None
+            if self._wait_for_fifos(xb):
+                put = subprocess.Popen(put_cmd, stdout=ulog, stderr=subprocess.STDOUT)
+                put.wait()
+                xb_rc = self._wait_fifo_peer(xb)
+            else:
+                ulog.write("Not started: xtrabackup created no named pipe (see the backup log)\n")
+                xb_rc = xb.returncode
         failed = []
-        if xb_rc is None:
+        if put is None:
+            how = f"exit code {xb_rc}" if xb_rc is not None and xb_rc >= 0 else f"killed after {FIFO_WAIT_TIMEOUT}s"
+            failed.append(f"xtrabackup created no named pipe in {self.fifo_dir} ({how}), "
+                          f"xbcloud put was not started, log: {backup_log}")
+        elif xb_rc is None:
             failed.append(f"xtrabackup still running {FIFO_WAIT_TIMEOUT}s after xbcloud put exited (killed), log: {backup_log}")
         elif xb_rc != 0:
             failed.append(f"xtrabackup exit code {xb_rc}, log: {backup_log}")
-        if put.returncode != 0:
+        if put is not None and put.returncode != 0:
             failed.append(f"xbcloud put exit code {put.returncode}, log: {upload_log}")
-        elif self._log_contains(upload_log, "Upload failed"):
+        elif put is not None and self._log_contains(upload_log, "Upload failed"):
             failed.append(f"xbcloud put reported 'Upload failed', log: {upload_log}")
         if failed:
             pytest.fail(f"ERR: FIFO backup and upload of {label} failed:\n  " + "\n  ".join(failed))

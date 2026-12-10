@@ -568,6 +568,12 @@ class BackupTestHelper:
         self.backup_params: str = ""
         self.prepare_params: str = ""
         self.restore_params: str = ""
+        # take_backup() replays the binlog written after the backup onto the
+        # restored server and compares every table with the source. Set False
+        # for loads whose binlog does not replay reliably (pstress creates
+        # tables without a primary key at random; their row events can fail
+        # with ERROR 1032): the restore is then checked with CHECK TABLE only.
+        self.replay_binlog: bool = True
         # Number of named pipes for backup_type="fifo" (see FIFO_STREAMS).
         self.fifo_streams: int = FIFO_STREAMS
         self.kmip_helper: KMIPHelper | None = None
@@ -2038,7 +2044,11 @@ class BackupTestHelper:
         # The "before" snapshot was taken from the live server after the
         # backup, so the restored data only matches it once the binlog
         # events from the backup position onward have been replayed.
-        binlog_applied = self._apply_binlog_since_backup(full_target, data_orig)
+        if self.replay_binlog:
+            binlog_applied = self._apply_binlog_since_backup(full_target, data_orig)
+        else:
+            print("Binlog replay disabled for this test (replay_binlog=False)")
+            binlog_applied = False
 
         # --- Verify ---
         if not binlog_applied:
@@ -3506,13 +3516,15 @@ class BackupTestHelper:
         self.check_tables()
 
     def run_keyring_component_backup(
-        self, page_tracking: bool = False, backup_type: str = "", cloud_params: str = ""
+        self, page_tracking: bool = False, backup_type: str = "", cloud_params: str = "",
+        load_options: str | None = None,
     ) -> None:
         """
         Run backup with keyring_file component (encryption).
         page_tracking: if True, add --page-tracking to backup params.
         backup_type, cloud_params: passed to take_backup() (e.g. "fifo" with the
         xbcloud options of the FIFO tests); default is a normal backup.
+        load_options: pstress options to use instead of this method's own.
         """
         if not self.server_version or not self.server_version_normalized:
             self.server_version, self.server_version_normalized = self.get_mysql_version()
@@ -3552,18 +3564,20 @@ class BackupTestHelper:
                 ],
                 check=True,
             )
-        self.run_load(tool_options)
+        self.run_load(load_options if load_options is not None else tool_options)
         self.take_backup(backup_type=backup_type, cloud_params=cloud_params)
         self.check_tables()
 
     def run_kmip_component_backup(
-        self, vault_type: str, backup_type: str = "", cloud_params: str = ""
+        self, vault_type: str, backup_type: str = "", cloud_params: str = "",
+        load_options: str | None = None,
     ) -> None:
         """
         Run backup with keyring_kmip component for the given vault type.
         Starts the KMIP server for vault_type, creates manifest and config, then runs backup flow.
         backup_type, cloud_params: passed to take_backup() (e.g. "fifo" with the
         xbcloud options of the FIFO tests); default is a normal backup.
+        load_options: pstress options to use instead of this method's own.
         """
         if not self.server_version or not self.server_version_normalized:
             self.server_version, self.server_version_normalized = self.get_mysql_version()
@@ -3606,7 +3620,7 @@ class BackupTestHelper:
         tool_options = f"--tables {self.num_tables} --records {self.table_size} --threads {self.threads} --seconds {self.seconds} --undo-tbs-sql 0"
 
         self.initialize_db()
-        self.run_load(tool_options)
+        self.run_load(load_options if load_options is not None else tool_options)
         self.take_backup(backup_type=backup_type, cloud_params=cloud_params)
         self.check_tables()
 

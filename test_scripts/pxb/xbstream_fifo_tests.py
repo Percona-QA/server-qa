@@ -4,7 +4,10 @@ This script tests backups streamed to S3 storage through the xbstream FIFO data
 sink (``--fifo-streams``/``--fifo-dir`` of xtrabackup, xbcloud and xbstream,
 PXB >= 8.0.33-28), with a local SeaweedFS container as the S3 server.
 Rewrite of xbstream_fifo_test.sh (now in old/).
-Assumption: PS and PXB are already installed as tarballs and Docker is available.
+The load is the bash script's: sysbench oltp_read_write for tests 1-3 and
+pstress for tests 4-7 (LOAD_TOOL is ignored).
+Assumption: PS and PXB are already installed as tarballs, sysbench and pstress
+are installed and Docker is available.
 """
 
 from __future__ import annotations
@@ -25,10 +28,6 @@ from test_helper import (
     FIFO_PARALLEL,
     FIFO_STREAMS,
     KMIP_CONFIGS,
-    NUM_TABLES,
-    SYSBENCH_NUM_TABLES,
-    SYSBENCH_TABLE_SIZE,
-    TABLE_SIZE,
     TEST_BASE_DIR,
     XTRABACKUP_DIR,
     BackupTestHelper,
@@ -153,6 +152,24 @@ def seaweedfs_cloud_params() -> str:
 
 
 # ============================================================================
+# Load, as in xbstream_fifo_test.sh: sysbench for tests 1-3, pstress for 4-7
+# ============================================================================
+
+# Tests 1-3: "oltp_insert prepare" of 500 tables x 1000 rows, then
+# "oltp_read_write" with 10 threads for 60 seconds in the background.
+SYSBENCH_TABLES = 500
+SYSBENCH_ROWS = 1000
+SYSBENCH_THREADS = 10
+SYSBENCH_SECONDS = 60
+# Test 4: partitioned tables only, no encryption.
+PSTRESS_PARTITION_OPTIONS = "--tables 150 --records 1000 --seconds 120 --threads 10 --no-encryption --only-partition-tables"
+# Tests 5-7: server with a keyring, pstress creates encrypted tables.
+PSTRESS_ENCRYPTED_OPTIONS = "--tables 500 --records 1000 --seconds 120 --threads 10"
+# Test 7 let pstress run this long before the backup.
+ENCRYPTED_BACKUP_DELAY = 60
+
+
+# ============================================================================
 # Fixtures
 # ============================================================================
 
@@ -185,14 +202,16 @@ def cloud_params(fifo_supported):
 
 @pytest.fixture(scope="function")
 def test_helper(request, cloud_params):
-    """Create a test helper instance for each test."""
+    """Create a test helper instance for each test (sysbench; the pstress tests switch with _use_pstress())."""
     test_name = request.node.name if hasattr(request, "node") else None
     with banner_for_test(test_name):
-        helper = BackupTestHelper(test_name=test_name)
-        # With sysbench, use the same table count/size as the other sysbench
-        # suites; keep the pstress values (NUM_TABLES/TABLE_SIZE) otherwise.
-        if helper.load_tool == "sysbench":
-            helper.num_tables, helper.table_size = SYSBENCH_NUM_TABLES, SYSBENCH_TABLE_SIZE
+        if os.environ.get("LOAD_TOOL"):
+            print(f"LOAD_TOOL={os.environ['LOAD_TOOL']} ignored: like the bash script, "
+                  "tests 1-3 use sysbench and tests 4-7 use pstress")
+        helper = BackupTestHelper(
+            test_name=test_name, load_tool="sysbench",
+            num_tables=SYSBENCH_TABLES, table_size=SYSBENCH_ROWS, seconds=SYSBENCH_SECONDS,
+        )
         helper.server_version, helper.server_version_normalized = helper.get_mysql_version()
         helper.xtrabackup_version, helper.xtrabackup_version_normalized = helper.get_xtrabackup_version()
         # Verify every restore with per-table CHECK TABLE, COUNT(*) and
@@ -222,32 +241,65 @@ def _default_mysqld_options() -> str:
     return "--log-bin=binlog --log-slave-updates --gtid-mode=ON --enforce-gtid-consistency --binlog-format=row --master_verify_checksum=ON --binlog_checksum=CRC32 --max-connections=5000"
 
 
-def _backup_params(test_helper, extra: str = "") -> str:
-    params = f"--parallel={BACKUP_PARALLEL} {CORE_FILE_OPT} --lock-ddl={test_helper.lock_ddl}"
+def _backup_params(test_helper, extra: str = "", parallel: bool = True) -> str:
+    """xtrabackup --backup options. The bash script used --parallel=64 for its full backups only."""
+    params = f"{CORE_FILE_OPT} --lock-ddl={test_helper.lock_ddl}"
+    if parallel:
+        params = f"--parallel={BACKUP_PARALLEL} {params}"
     return f"{extra} {params}" if extra else params
 
 
-def _pstress_tool_options(test_helper, extra: str = "") -> str:
-    """pstress options (ignored by run_load() when the load tool is sysbench)."""
-    tool_options = (
-        f"--tables {test_helper.num_tables} --records {test_helper.table_size} "
-        f"--threads {test_helper.threads} --seconds {test_helper.seconds} --no-encryption --undo-tbs-sql 0"
-    )
-    if test_helper.server_type == "MS":
-        tool_options += " --no-column-compression --no-temp-tables"
-    if extra:
-        tool_options += f" {extra}"
-    return tool_options
+def _require_sysbench() -> None:
+    if not shutil.which("sysbench"):
+        pytest.fail("ERROR: sysbench is not installed (tests 1-3 load data with sysbench)")
 
 
-def _init_and_load(test_helper, backup_params: str, tool_options: str | None = None) -> None:
-    """Start a server without keyring, load data and start the background load."""
+def _sysbench_read_write(test_helper) -> None:
+    """Start sysbench oltp_read_write in the background, as the bash script did.
+
+    --table-size keeps the updated/deleted/re-inserted ids within the prepared
+    rows (the bash script left it at sysbench's default of 10000).
+    """
+    print(f"=>Run sysbench oltp_read_write ({SYSBENCH_THREADS} threads, {SYSBENCH_SECONDS}s)")
+    cmd = [
+        "sysbench", "/usr/share/sysbench/oltp_read_write.lua",
+        "--mysql-db=test", "--mysql-user=root", "--db-driver=mysql",
+        f"--mysql-socket={test_helper.socket_path}",
+        f"--threads={SYSBENCH_THREADS}", f"--tables={test_helper.num_tables}",
+        f"--table-size={test_helper.table_size}", f"--time={SYSBENCH_SECONDS}",
+        "--report-interval=1", "--events=1870000000", "--db-ps-mode=disable", "run",
+    ]
+    test_helper.run_command(cmd, check=False, background=True,
+                            log_file=os.path.join(test_helper.logdir, "sysbench_run.log"))
+
+
+def _init_sysbench(test_helper, backup_params: str) -> None:
+    """Tests 1-3: server without keyring, sysbench prepare, then the read/write load."""
+    _require_sysbench()
     test_helper.mysqld_options = _default_mysqld_options()
     test_helper.backup_params = backup_params
     test_helper.prepare_params = CORE_FILE_OPT
     test_helper.restore_params = ""
     test_helper.initialize_db()
-    test_helper.run_load(tool_options if tool_options is not None else _pstress_tool_options(test_helper))
+    _sysbench_read_write(test_helper)
+
+
+def _use_pstress(test_helper) -> None:
+    """Switch a test to pstress (tests 4-7).
+
+    pstress creates tables without a primary key at random, and their row
+    events do not always replay (ERROR 1032), so these tests do not replay
+    the binlog: the restore is checked with CHECK TABLE on every table (the
+    bash script only checked that the server started).
+    """
+    test_helper.load_tool = "pstress"
+    test_helper.replay_binlog = False
+
+
+def _pstress_options(test_helper, options: str) -> str:
+    if test_helper.server_type == "MS":
+        options += " --no-column-compression"
+    return options
 
 
 # ============================================================================
@@ -255,20 +307,20 @@ def _init_and_load(test_helper, backup_params: str, tool_options: str | None = N
 # ============================================================================
 
 def test_fifo_full_backup(test_helper, cloud_params):
-    """1. Full backup through FIFO streams under load: upload, download, prepare, restore."""
-    _init_and_load(test_helper, _backup_params(test_helper))
+    """1. Full backup through FIFO streams under sysbench read/write load: upload, download, prepare, restore."""
+    _init_sysbench(test_helper, _backup_params(test_helper))
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params, full_only=True)
 
 
 def test_fifo_incremental_backup(test_helper, cloud_params):
-    """2. Full and incremental backups through FIFO streams while the load runs."""
-    _init_and_load(test_helper, _backup_params(test_helper))
+    """2. Full and incremental backups through FIFO streams while the sysbench load runs."""
+    _init_sysbench(test_helper, _backup_params(test_helper, parallel=False))
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params)
 
 
 def test_fifo_compressed_backup(test_helper, cloud_params):
-    """3. zstd-compressed full backup through FIFO streams; decompressed after download."""
-    _init_and_load(
+    """3. zstd-compressed full backup through FIFO streams under sysbench load; decompressed after download."""
+    _init_sysbench(
         test_helper,
         _backup_params(test_helper, "--compress=zstd --compress-zstd-level=19 --compress-threads=10"),
     )
@@ -276,35 +328,60 @@ def test_fifo_compressed_backup(test_helper, cloud_params):
 
 
 def test_fifo_partitioned_tables_backup(test_helper, cloud_params):
-    """4. Incremental backups through FIFO streams of partitioned tables (pstress --only-partition-tables).
-
-    Always uses pstress, whatever LOAD_TOOL is set to: sysbench has no partitioned tables.
-    """
-    if test_helper.load_tool != "pstress":
-        print(f"LOAD_TOOL={test_helper.load_tool}: this test always uses pstress")
-        test_helper.load_tool = "pstress"
-        test_helper.num_tables, test_helper.table_size = NUM_TABLES, TABLE_SIZE
-    _init_and_load(test_helper, _backup_params(test_helper), _pstress_tool_options(test_helper, "--only-partition-tables"))
+    """4. Incremental backups through FIFO streams under pstress --only-partition-tables load."""
+    _use_pstress(test_helper)
+    test_helper.mysqld_options = _default_mysqld_options()
+    test_helper.backup_params = _backup_params(test_helper, parallel=False)
+    test_helper.prepare_params = CORE_FILE_OPT
+    test_helper.restore_params = ""
+    test_helper.initialize_db()
+    test_helper.run_load(_pstress_options(test_helper, PSTRESS_PARTITION_OPTIONS))
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params)
 
 
 def test_fifo_keyring_file_backup(test_helper, cloud_params):
-    """5. Encrypted tables with the keyring_file component: incremental backups through FIFO streams."""
-    test_helper.run_keyring_component_backup(backup_type="fifo", cloud_params=cloud_params)
+    """5. Encrypted tables with the keyring_file component, pstress load: incremental backups through FIFO streams."""
+    _use_pstress(test_helper)
+    test_helper.run_keyring_component_backup(
+        backup_type="fifo", cloud_params=cloud_params,
+        load_options=_pstress_options(test_helper, PSTRESS_ENCRYPTED_OPTIONS),
+    )
 
 
 @pytest.mark.parametrize("vault_type", VAULT_TYPES)
 def test_fifo_kmip_backup(test_helper, cloud_params, vault_type):
-    """6. Encrypted tables with the keyring_kmip component, one test per KMIP vault type."""
-    test_helper.run_kmip_component_backup(vault_type, backup_type="fifo", cloud_params=cloud_params)
+    """6. Encrypted tables with the keyring_kmip component, pstress load, one test per KMIP vault type."""
+    _use_pstress(test_helper)
+    test_helper.run_kmip_component_backup(
+        vault_type, backup_type="fifo", cloud_params=cloud_params,
+        load_options=_pstress_options(test_helper, PSTRESS_ENCRYPTED_OPTIONS),
+    )
 
 
 def test_fifo_encrypted_backup(test_helper, cloud_params):
-    """7. AES256-encrypted full backup (--encrypt) through FIFO streams; decrypted after download."""
-    _init_and_load(
-        test_helper,
-        _backup_params(test_helper, f"--encrypt=AES256 --encrypt-key={test_helper.encrypt_key} --encrypt-threads=10"),
+    """7. AES256-encrypted full backup (--encrypt) through FIFO streams of a keyring_file server under pstress load.
+
+    As in the bash script, the server has a keyring (pstress creates
+    encrypted tables) and pstress runs for a minute before the backup.
+    """
+    if test_helper.server_version_normalized < 80000:
+        pytest.skip("Component keyring is not supported in 5.7")
+    _use_pstress(test_helper)
+    test_helper.create_keyring_manifest("component_keyring_file")
+    keyring_config = test_helper.create_keyring_config(
+        "keyring_file_component", keyring_path=os.path.join(test_helper.logdir, "keyring"),
     )
+    plugin_dir = f"--xtrabackup-plugin-dir={test_helper.xtrabackup_dir}/../lib/plugin"
+    test_helper.mysqld_options = _default_mysqld_options()
+    test_helper.backup_params = _backup_params(
+        test_helper, f"{plugin_dir} --encrypt=AES256 --encrypt-key={test_helper.encrypt_key}",
+    )
+    test_helper.prepare_params = f"{plugin_dir} {CORE_FILE_OPT} --component-keyring-config={keyring_config}"
+    test_helper.restore_params = test_helper.prepare_params
+    test_helper.initialize_db()
+    test_helper.run_load(_pstress_options(test_helper, PSTRESS_ENCRYPTED_OPTIONS))
+    print(f"=>Letting pstress run {ENCRYPTED_BACKUP_DELAY}s before the backup")
+    time.sleep(ENCRYPTED_BACKUP_DELAY)
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params, full_only=True)
 
 
@@ -343,13 +420,12 @@ if __name__ == "__main__":
         print("(xtrabackup/xbcloud/xbstream --fifo-streams), with a local SeaweedFS S3 server.")
         print("Assumption: PS and PXB (>= 8.0.33-28) are already installed as tarballs, Docker is available")
         print("Usage: ")
-        print("1. Compile pstress with mysql (or set LOAD_TOOL=sysbench; test 4 always uses pstress)")
+        print("1. Install sysbench and compile pstress with mysql (tests 1-3 use sysbench, 4-7 pstress)")
         print("2. Set environment variables (or use defaults):")
         print("   export TEST_BASE_DIR=$HOME/xbstream_fifo_tests")
         print("   export XTRABACKUP_DIR=$HOME/percona-xtrabackup-8.4.0-5-Linux-x86_64.glibc2.35/bin")
         print("   export MYSQLDIR=$HOME/Percona-Server-8.4.7-7-Linux.x86_64.glibc2.35")
         print("   export QASCRIPTS=$HOME/server-qa")
-        print("   export LOAD_TOOL=pstress")
         print("   export LOAD_TOOL_DIR=$HOME/lab/pstress/src")
         print(f"   export FIFO_STREAMS={FIFO_STREAMS}      # optional, number of FIFO streams")
         print(f"   export SEAWEEDFS_PORT={SEAWEEDFS_PORT}  # optional, S3 port of the SeaweedFS container")

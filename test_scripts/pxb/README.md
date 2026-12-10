@@ -915,7 +915,7 @@ python upgrade_backup_tests.py All
 
 ## xbstream_fifo_tests.py — xbstream FIFO data sink tests
 
-Tests in `xbstream_fifo_tests.py` take backups under load and stream them to S3 storage through the xbstream **FIFO data sink** (PXB >= 8.0.33-28): `xtrabackup --backup --stream=xbstream` writes to `FIFO_STREAMS` named pipes that `xbcloud put` reads in parallel, and `xbcloud get` writes named pipes that `xbstream -x` reads. Each test then decrypts/decompresses if needed, prepares (full + incremental chain), restores over the primary, replays the binlog written after the backup and compares every table (`CHECK TABLE`, `COUNT(*)`, `CHECKSUM TABLE`) with the server before the restore.
+Tests in `xbstream_fifo_tests.py` take backups under load and stream them to S3 storage through the xbstream **FIFO data sink** (PXB >= 8.0.33-28): `xtrabackup --backup --stream=xbstream` writes to `FIFO_STREAMS` named pipes that `xbcloud put` reads in parallel, and `xbcloud get` writes named pipes that `xbstream -x` reads. Each test then decrypts/decompresses if needed, prepares (full + incremental chain), restores over the primary and checks every table. The sysbench tests (1–3) also replay the binlog written after the backup and compare every table (`COUNT(*)`, `CHECKSUM TABLE`, no missing `id`) with the server before the restore.
 
 This is a Python rewrite of `xbstream_fifo_test.sh` (now in `old/`). The FIFO steps are `take_backup(backup_type="fifo", cloud_params=...)` in `test_helper.py` (`_fifo_upload` / `_fifo_download`); `full_only=True` takes and restores a full backup without incrementals. The PXB version handling of `pxb_helper.sh` (`--check-tables` on prepare from PXB 8.4.0-6) is already in `test_helper.py`. The S3 server is a local **SeaweedFS** container, started by the module like the bash script did (credentials `admin`/`password`, bucket `my-bucket`), and stopped after the last test if the module started it.
 
@@ -925,14 +925,18 @@ In addition to the [common prerequisites](#common-prerequisites):
 
 - PXB 8.0.33-28 or later (the whole module is skipped when `xtrabackup --help` has no `--fifo-streams`).
 - **Docker**, usable without `sudo`, for the SeaweedFS container (and the `pykmip` KMIP container).
-- **pstress** (default load tool) or **sysbench**. `test_fifo_partitioned_tables_backup` always uses pstress.
+- **sysbench** and **pstress** (`pstress-ps`, or `pstress-ms` for MySQL, in `LOAD_TOOL_DIR`). The load is the bash script's, whatever `LOAD_TOOL` is set to:
+  - tests 1–3: sysbench `oltp_insert prepare` of 500 tables x 1000 rows, then `oltp_read_write` with 10 threads for 60 s;
+  - test 4: pstress `--tables 150 --records 1000 --seconds 120 --threads 10 --no-encryption --only-partition-tables`;
+  - tests 5–7: pstress `--tables 500 --records 1000 --seconds 120 --threads 10` on a server with a keyring (encrypted tables).
+
+  pstress creates tables without a primary key at random, and row events on those do not always replay (`ERROR 1032 Can't find record`). So the pstress tests (4–7) set `replay_binlog=False`: the restored server is checked with `CHECK TABLE` on every table, but its data is not compared with the source.
 
 ### Additional environment variables
 
 ```bash
 export TEST_BASE_DIR=$HOME/xbstream_fifo_tests
-export LOAD_TOOL=pstress                 # or sysbench (10 tables x 1000 rows)
-export LOAD_TOOL_DIR=$HOME/lab/pstress/src
+export LOAD_TOOL_DIR=$HOME/lab/pstress/src   # pstress for tests 4-7
 ```
 
 Optional:
@@ -982,12 +986,12 @@ python xbstream_fifo_tests.py -v Full_backup_tests Incremental_backup_tests   # 
 
 | Test | Bash test | Notes |
 |------|-----------|-------|
-| `test_fifo_full_backup` | 1 | Full backup only, under load |
-| `test_fifo_incremental_backup` | 2 | Full + incremental backups while the load runs (each one uploaded, downloaded and deleted through FIFO streams) |
-| `test_fifo_compressed_backup` | 3 | Full backup with `--compress=zstd --compress-zstd-level=19 --compress-threads=10` |
-| `test_fifo_partitioned_tables_backup` | 4 | pstress `--only-partition-tables` load, full + incremental backups; always pstress |
-| `test_fifo_keyring_file_backup` | 5 | Encrypted server with the `keyring_file` component (`run_keyring_component_backup`); skipped on 5.7 |
-| `test_fifo_kmip_backup` | 6, 6.5 | Param: one id per vault in `KMIP_CONFIGS` (e.g. `[pykmip]`, `[fortanix]`), `keyring_kmip` component (`run_kmip_component_backup`); skipped on 5.7 and MS; Fortanix needs `FORTANIX_EMAIL`, `FORTANIX_PASSWORD` |
-| `test_fifo_encrypted_backup` | 7 | Full backup with `--encrypt=AES256` (key: `ENCRYPT_KEY`), decrypted after download |
+| `test_fifo_full_backup` | 1 | Full backup only (`--parallel=64`), sysbench read/write load |
+| `test_fifo_incremental_backup` | 2 | Full + incremental backups while the sysbench load runs (each one uploaded, downloaded and deleted through FIFO streams) |
+| `test_fifo_compressed_backup` | 3 | Full backup with `--compress=zstd --compress-zstd-level=19 --compress-threads=10`, sysbench load |
+| `test_fifo_partitioned_tables_backup` | 4 | Full + incremental backups under pstress `--only-partition-tables` load; no data comparison |
+| `test_fifo_keyring_file_backup` | 5 | Encrypted server with the `keyring_file` component (`run_keyring_component_backup`), pstress load; skipped on 5.7; no data comparison |
+| `test_fifo_kmip_backup` | 6, 6.5 | Param: one id per vault in `KMIP_CONFIGS` (e.g. `[pykmip]`, `[fortanix]`), `keyring_kmip` component (`run_kmip_component_backup`), pstress load; skipped on 5.7 and MS; Fortanix needs `FORTANIX_EMAIL`, `FORTANIX_PASSWORD`; no data comparison |
+| `test_fifo_encrypted_backup` | 7 | Full backup with `--encrypt=AES256` (key: `ENCRYPT_KEY`) of a `keyring_file` server, pstress started 60 s before the backup; decrypted after download; skipped on 5.7; no data comparison |
 
-Differences from the bash script: every test starts its own server and data instead of reusing the previous test's restored datadir; restores are verified (the bash script only checked that the server started); the number of incremental backups follows the load duration, as in the other suites, instead of a fixed three; and `test_fifo_encrypted_backup` runs against a server without a keyring.
+Differences from the bash script: every test starts its own server and data instead of reusing the previous test's restored datadir (so tests 2 and 3 prepare their own 500 sysbench tables); restores are checked (the bash script only checked that the server started), with a full data comparison for the sysbench tests; sysbench `oltp_read_write` gets `--table-size=1000` so it updates and re-inserts the prepared rows (the bash script left sysbench's default of 10000); the number of incremental backups follows the load duration, as in the other suites, instead of a fixed three; and test 7 uses its own `keyring_file` server instead of the keyring left by the previous test.

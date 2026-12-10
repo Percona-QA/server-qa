@@ -2177,12 +2177,84 @@ class BackupTestHelper:
             cmd.append("--skip-comments")
         return cmd
 
+    def _replay_binlog(self, binlog_path: str, start_pos: str, log_name: str = "binlog_replay") -> None:
+        """Replay ``binlog_path`` from ``start_pos`` on the primary; fail the test on any error.
+
+        ``mysqlbinlog`` writes the SQL to ``<logdir>/<log_name>.sql`` first, then
+        the ``mysql`` client (see :meth:`_binlog_replay_mysql_cmd`) runs it, with
+        its output in ``<logdir>/<log_name>_log``. On failure the message shows
+        mysql's ERROR line(s); "at line N" refers to the .sql file, which is
+        kept. It is removed after a successful replay.
+        """
+        sql_file = os.path.join(self.logdir, f"{log_name}.sql")
+        log_file = os.path.join(self.logdir, f"{log_name}_log")
+        dump_cmd = [os.path.join(self.mysqldir, "bin/mysqlbinlog"), binlog_path, f"--start-position={start_pos}"]
+        replay_cmd = self._binlog_replay_mysql_cmd()
+        with open(sql_file, "wb") as sql, open(log_file, "w") as log:
+            log.write(f"Command: {' '.join(dump_cmd)} > {sql_file}\nTime: {datetime.now()}\n")
+            log.flush()
+            dump = subprocess.run(dump_cmd, stdout=sql, stderr=log, check=False)
+        if dump.returncode != 0:
+            pytest.fail(
+                f"ERR: mysqlbinlog could not read {binlog_path} (exit code {dump.returncode}). Log: {log_file}"
+            )
+        with open(sql_file, "rb") as sql, open(log_file, "a") as log:
+            log.write(f"Command: {' '.join(replay_cmd)} < {sql_file}\nTime: {datetime.now()}\n")
+            log.flush()
+            replay = subprocess.run(replay_cmd, stdin=sql, stdout=log, stderr=subprocess.PIPE, text=True, check=False)
+            log.write(replay.stderr)
+        if replay.returncode != 0:
+            lines = replay.stderr.strip().splitlines()
+            errors = [line for line in lines if line.startswith("ERROR")] or lines[-5:]
+            details = [*errors, f"Replayed SQL: {sql_file}", f"Log: {log_file}"]
+            details += self._binlog_replay_failure_details(dump_cmd, sql_file, errors, log_name)
+            pytest.fail(
+                f"ERR: The binlog could not be applied to the restored data (mysql exit code {replay.returncode}):\n  "
+                + "\n  ".join(details)
+            )
+        os.remove(sql_file)
+
+    def _binlog_replay_failure_details(
+        self, dump_cmd: list[str], sql_file: str, errors: list[str], log_name: str
+    ) -> list[str]:
+        """Lines for the failure message that point at the transaction replay stopped in.
+
+        Finds the GTID of the transaction around mysql's "at line N" in
+        ``sql_file`` and writes ``<log_name>_decoded.sql``: the same binlog
+        range with the row events decoded (``mysqlbinlog -vv
+        --base64-output=decode-rows``), where that GTID shows the rows the
+        transaction changed (e.g. the row ERROR 1032 could not find).
+        """
+        details = []
+        match = re.search(r" at line (\d+)", errors[0]) if errors else None
+        if match:
+            fail_line = int(match.group(1))
+            gtid = ""
+            with open(sql_file, encoding="utf-8", errors="replace") as f:
+                for num, line in enumerate(f, 1):
+                    if num > fail_line:
+                        break
+                    if "GTID_NEXT=" in line:
+                        gtid_match = re.search(r"GTID_NEXT=\s*'([^']+)'", line)
+                        gtid = gtid_match.group(1) if gtid_match else gtid
+            if gtid:
+                details.append(f"Failing transaction: GTID {gtid}")
+        decoded = os.path.join(self.logdir, f"{log_name}_decoded.sql")
+        with open(decoded, "w") as out:
+            result = subprocess.run(
+                [dump_cmd[0], "-vv", "--base64-output=decode-rows", *dump_cmd[1:]],
+                stdout=out, stderr=subprocess.STDOUT, check=False,
+            )
+        if result.returncode == 0:
+            details.append(f"Decoded row events: {decoded}")
+        return details
+
     def _apply_binlog_since_backup(self, full_target: str, data_orig: str) -> bool:
         """Replay binlog events written after the backup onto the restored server.
 
         Reads the binlog file/position from ``xtrabackup_binlog_info`` in the
-        backup and pipes ``mysqlbinlog --start-position`` from the original
-        (moved-aside) datadir into the restored server.
+        backup and replays ``mysqlbinlog --start-position`` output from the
+        original (moved-aside) datadir on the restored server (:meth:`_replay_binlog`).
 
         Returns True if the binlog was replayed, so before/after data can be
         compared; False only when replay is intentionally not possible
@@ -2228,24 +2300,7 @@ class BackupTestHelper:
             return False
 
         print(f"Applying binlog to restored data starting from {xb_binlog_file}, {xb_binlog_pos}")
-        mysqlbinlog = subprocess.Popen(
-            [os.path.join(self.mysqldir, "bin/mysqlbinlog"), binlog_path, f"--start-position={xb_binlog_pos}"],
-            stdout=subprocess.PIPE,
-        )
-        mysql = subprocess.Popen(
-            self._binlog_replay_mysql_cmd(),
-            stdin=mysqlbinlog.stdout,
-        )
-        mysqlbinlog.stdout.close()
-        mysql.communicate()
-        mysqlbinlog.wait()
-        # Check both ends of the pipe: if mysqlbinlog fails without producing
-        # SQL, mysql still exits 0 on the empty input.
-        if mysqlbinlog.returncode != 0 or mysql.returncode != 0:
-            pytest.fail(
-                "ERR: The binlog could not be applied to the restored data "
-                f"(mysqlbinlog exit code {mysqlbinlog.returncode}, mysql exit code {mysql.returncode})"
-            )
+        self._replay_binlog(binlog_path, xb_binlog_pos)
 
         time.sleep(5)
         return True
@@ -3342,28 +3397,7 @@ class BackupTestHelper:
                 )
             elif os.path.exists(binlog_path):
                 print(f"Applying binlog to restored data starting from {xb_binlog_file}, {xb_binlog_pos}")
-                mysqlbinlog = subprocess.Popen(
-                    [
-                        os.path.join(self.mysqldir, "bin/mysqlbinlog"),
-                        binlog_path,
-                        f"--start-position={xb_binlog_pos}",
-                    ],
-                    stdout=subprocess.PIPE,
-                )
-                mysql = subprocess.Popen(
-                    self._binlog_replay_mysql_cmd(),
-                    stdin=mysqlbinlog.stdout,
-                )
-                mysqlbinlog.stdout.close()
-                mysql.communicate()
-                mysqlbinlog.wait()
-                # Check both ends of the pipe: if mysqlbinlog fails without
-                # producing SQL, mysql still exits 0 on the empty input.
-                if mysqlbinlog.returncode != 0 or mysql.returncode != 0:
-                    pytest.fail(
-                        "ERR: The binlog could not be applied to the restored data "
-                        f"(mysqlbinlog exit code {mysqlbinlog.returncode}, mysql exit code {mysql.returncode})"
-                    )
+                self._replay_binlog(binlog_path, xb_binlog_pos)
             if not binlog_encrypted:
                 time.sleep(5)
                 print("Collecting table count after restore")

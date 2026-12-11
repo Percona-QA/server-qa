@@ -78,6 +78,26 @@ WRITERS_QUIESCE_TIMEOUT = int(os.environ.get("WRITERS_QUIESCE_TIMEOUT", "600"))
 # run_command() retries those (and only those) failures automatically.
 XTRABACKUP_KEYRING_RETRY = int(os.environ.get("XTRABACKUP_KEYRING_RETRY", "2"))
 XTRABACKUP_KEYRING_RETRY_DELAY = int(os.environ.get("XTRABACKUP_KEYRING_RETRY_DELAY", "5"))
+# Max seconds one xtrabackup run started by run_command() with a log file
+# (prepare, copy-back, normal backups) may take. When it is reached the test
+# saves gdb stack traces of xtrabackup next to its log, kills it and fails, so
+# a hang cannot block a run for hours. 0 disables the timeout (also off with USE_RR).
+XTRABACKUP_TIMEOUT = int(os.environ.get("XTRABACKUP_TIMEOUT", "3600"))
+# Seconds between the two stack traces taken of a hung xtrabackup: identical
+# stacks mean a real hang rather than slow progress.
+HANG_STACK_INTERVAL = 30
+# Started through this launcher, xtrabackup allows any process of the same
+# user to ptrace it (prctl PR_SET_PTRACER_ANY) before it execs. With Yama
+# ptrace_scope=1 (Ubuntu/Debian default) gdb can then attach to it without
+# sudo; otherwise only its parent could. The setting survives exec.
+_PTRACE_ANY_LAUNCHER = (
+    "import ctypes, os, sys\n"
+    "try:\n"
+    "    ctypes.CDLL(None, use_errno=True).prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
 TEST_BASE_DIR = os.environ.get("TEST_BASE_DIR", os.path.join(HOME, "inc_backup_load_tests"))
 XTRABACKUP_DIR = os.environ.get("XTRABACKUP_DIR", os.path.join(HOME, "pxb-9.1/bld_9.1/install/bin"))
 MYSQLDIR = os.environ.get("MYSQLDIR", os.path.join(HOME, "mysql-9.1/bld_9.1/install"))
@@ -954,17 +974,24 @@ class BackupTestHelper:
             XTRABACKUP_KEYRING_RETRY if is_xtrabackup and capture_output else 0
         )
 
+        # xtrabackup with a log file: its output goes to the log while it runs
+        # (tail -f shows a slow or stuck prepare), with XTRABACKUP_TIMEOUT.
+        live_log = bool(is_xtrabackup and log_file and capture_output)
+
         attempt = 0
         while True:
             # Run with check=False internally so we can decide on retry;
             # the user's `check` is honored once the loop terminates.
-            result = subprocess.run(
-                cmd,
-                capture_output=capture_output,
-                text=True,
-                check=False,
-            )
-            if log_file and capture_output:
+            if live_log:
+                result = self._run_xtrabackup_live(cmd, log_file)
+            else:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=capture_output,
+                    text=True,
+                    check=False,
+                )
+            if log_file and capture_output and not live_log:
                 with open(log_file, "a", encoding="utf-8") as f:
                     if result.stdout:
                         f.write(result.stdout)
@@ -1003,6 +1030,85 @@ class BackupTestHelper:
                 result.returncode, cmd, output=result.stdout, stderr=result.stderr
             )
         return result
+
+    def _run_xtrabackup_live(self, cmd: list[str], log_file: str) -> subprocess.CompletedProcess:
+        """Run xtrabackup with its output appended to ``log_file`` as it is written.
+
+        Returns a CompletedProcess whose ``stdout`` is what this run wrote to
+        the log (``stderr`` is merged into it), like the captured output of
+        the non-live path. After XTRABACKUP_TIMEOUT seconds, saves stack
+        traces (:meth:`_dump_hang_stacks`), kills xtrabackup and fails the test.
+        """
+        start = os.path.getsize(log_file) if os.path.exists(log_file) else 0
+        launch = cmd
+        if sys.platform.startswith("linux"):
+            launch = [sys.executable, "-c", _PTRACE_ANY_LAUNCHER, *cmd]
+        timeout = None if (USE_RR or XTRABACKUP_TIMEOUT <= 0) else XTRABACKUP_TIMEOUT
+        with open(log_file, "a", encoding="utf-8") as f:
+            proc = subprocess.Popen(launch, stdout=f, stderr=subprocess.STDOUT)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                print(f"ERR: xtrabackup (pid {proc.pid}) still running after {timeout}s, taking stack traces")
+                stack_file = self._dump_hang_stacks(proc.pid, log_file)
+                proc.kill()
+                proc.wait()
+                f.write(f"\n=== Killed by the test: still running after {timeout}s "
+                        f"(XTRABACKUP_TIMEOUT). Stack traces: {stack_file} ===\n")
+                f.flush()
+                pytest.fail(
+                    f"ERR: xtrabackup did not finish within {timeout}s (XTRABACKUP_TIMEOUT) and was killed.\n"
+                    f"  Stack traces: {stack_file}\n  Log: {log_file}"
+                )
+        with open(log_file, "rb") as f:
+            f.seek(start)
+            out = f.read().decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, "")
+
+    def _dump_hang_stacks(self, pid: int, log_file: str) -> str:
+        """Write two gdb stack traces of ``pid``, HANG_STACK_INTERVAL seconds apart, to ``<log_file>_stacks.txt``."""
+        stack_file = f"{log_file}_stacks.txt"
+        gdb = shutil.which("gdb")
+        with open(stack_file, "w", encoding="utf-8") as out:
+            if not gdb:
+                out.write("gdb is not installed: no stack traces\n")
+                return stack_file
+            for n in (1, 2):
+                text, how = self._gdb_backtrace(gdb, pid)
+                out.write(f"=== Stack trace {n} of pid {pid} at {datetime.now()} ({how}) ===\n{text}\n")
+                out.flush()
+                if how == "failed":
+                    break
+                if n == 1:
+                    time.sleep(HANG_STACK_INTERVAL)
+        print(f"..Stack traces saved: {stack_file}")
+        return stack_file
+
+    @staticmethod
+    def _gdb_backtrace(gdb: str, pid: int) -> tuple[str, str]:
+        """``thread apply all bt`` of ``pid``: plain gdb first, then ``sudo -n gdb``.
+
+        ``sudo -n`` never prompts: it works where passwordless sudo exists
+        and fails at once elsewhere. Returns (output, how); how is "failed"
+        with the reasons as output if no attempt produced a stack.
+        """
+        base = [gdb, "-p", str(pid), "-batch", "-ex", "thread apply all bt"]
+        attempts = [([], "gdb")]
+        if shutil.which("sudo"):
+            attempts.append((["sudo", "-n"], "sudo -n gdb"))
+        reasons = []
+        for prefix, how in attempts:
+            try:
+                r = subprocess.run(prefix + base, capture_output=True, text=True, timeout=180, check=False)
+            except subprocess.TimeoutExpired:
+                reasons.append(f"{how}: timed out after 180s")
+                continue
+            text = (r.stdout or "") + (r.stderr or "")
+            # gdb exits 0 even when it cannot attach ("ptrace: Operation not permitted").
+            if re.search(r"^Thread \d+ ", text, re.MULTILINE):
+                return text, how
+            reasons.append(f"{how}: exit code {r.returncode}: {text.strip()[-500:]}")
+        return "\n".join(reasons), "failed"
 
     def start_server(self):
         """Start MySQL primary server (thin delegator to ``self.primary.start``)."""

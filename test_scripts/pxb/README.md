@@ -79,6 +79,12 @@
 
    `take_backup()` then copies the full and incremental backups to `<backup dir>/unprepared/full`, `.../inc1`, … before preparing them. Without `DISABLE_CLEANUP=1` the copy is removed with the backup directory after the test.
 
+   **xtrabackup logs and hangs:** xtrabackup runs with a log file (prepare, copy-back, normal backups) write their output to that log while they run, so `tail -f` shows how far a slow or stuck prepare got. If one runs longer than `XTRABACKUP_TIMEOUT` seconds (default `3600`; `0` disables it, and it is off with `USE_RR=1`), the test writes two gdb stack traces, 30 s apart, to `<log>_stacks.txt`, kills xtrabackup and fails. No sudo is needed for gdb: xtrabackup is started so that processes of the same user may attach to it (`prctl(PR_SET_PTRACER_ANY)`), which works with the usual `kernel.yama.ptrace_scope=1`. If plain gdb still cannot attach, `sudo -n gdb` is tried (passwordless sudo only, never prompts); without gdb installed the stack file says so.
+
+   ```bash
+   export XTRABACKUP_TIMEOUT=1800
+   ```
+
    **Optional:** Core dumps from `mysqld` and `xtrabackup` are disabled by default. To enable them (e.g. for debugging crashes), set:
 
    ```bash

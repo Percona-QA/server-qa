@@ -71,6 +71,14 @@
 
    If `DISABLE_CLEANUP` is not set or is not `1`, cleanup runs as usual.
 
+   **Optional:** To keep the backups as they were before `--prepare` (e.g. to reproduce a prepare failure for a bug report), set:
+
+   ```bash
+   export KEEP_UNPREPARED_BACKUP=1 DISABLE_CLEANUP=1
+   ```
+
+   `take_backup()` then copies the full and incremental backups to `<backup dir>/unprepared/full`, `.../inc1`, … before preparing them. Without `DISABLE_CLEANUP=1` the copy is removed with the backup directory after the test.
+
    **Optional:** Core dumps from `mysqld` and `xtrabackup` are disabled by default. To enable them (e.g. for debugging crashes), set:
 
    ```bash

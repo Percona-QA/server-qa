@@ -148,6 +148,11 @@ FIFO_PARALLEL = int(os.environ.get("FIFO_PARALLEL", "64"))
 # Seconds to wait for the second process of a FIFO pair (xtrabackup after
 # xbcloud put, xbstream after xbcloud get) once the first has exited.
 FIFO_WAIT_TIMEOUT = int(os.environ.get("FIFO_WAIT_TIMEOUT", "600"))
+# KEEP_UNPREPARED_BACKUP=1: take_backup() copies the full and incremental
+# backups to <backup_dir>/unprepared before preparing them, so a failing
+# --prepare can be repeated (e.g. for a bug report). Combine with
+# DISABLE_CLEANUP=1, or cleanup removes backup_dir after the test.
+KEEP_UNPREPARED_BACKUP = os.environ.get("KEEP_UNPREPARED_BACKUP", "0") == "1"
 INSTALL_TYPE = os.environ.get("INSTALL_TYPE", "tarball")  # tarball or package
 ROCKSDB = os.environ.get("ROCKSDB", "enabled")  # enabled or disabled
 BACKUP_USER = os.environ.get("BACKUP_USER", "root")
@@ -1574,6 +1579,28 @@ class BackupTestHelper:
         else:
             print(f"..{label[:1].upper() + label[1:]} was successfully deleted from the cloud.\n  Logs available at: {delete_log}")
 
+    @staticmethod
+    def _fifo_backup_args(backup_type: str) -> list[str]:
+        """Extra xtrabackup --backup options for backup_type="fifo".
+
+        ``--register-redo-log-consumer`` (as the normal backups use): the server
+        then does not reuse a redo log file before xtrabackup has copied it.
+        Without it, a slow stream (e.g. ``--compress=zstd --compress-zstd-level=19``
+        under load) loses the race: "Unable to open './#innodb_redo/#ib_redoN'",
+        "read_logfile() failed". FIFO needs PXB >= 8.0.33, which has the option.
+        """
+        return ["--register-redo-log-consumer"] if backup_type == "fifo" else []
+
+    def _keep_unprepared_backup(self, total_inc: int) -> None:
+        """Copy full and inc1..total_inc to <backup_dir>/unprepared (KEEP_UNPREPARED_BACKUP=1)."""
+        keep_dir = os.path.join(self.backup_dir, "unprepared")
+        print(f"=>Keeping a copy of the backups before prepare (KEEP_UNPREPARED_BACKUP=1): {keep_dir}")
+        if os.path.exists(keep_dir):
+            shutil.rmtree(keep_dir)
+        for name in ["full"] + [f"inc{i}" for i in range(1, total_inc + 1)]:
+            shutil.copytree(os.path.join(self.backup_dir, name), os.path.join(keep_dir, name), symlinks=True)
+        print(f"..Copied {1 + total_inc} backup(s) to {keep_dir}")
+
     def _fifo_params(self) -> list[str]:
         """``--fifo-streams``/``--fifo-dir`` options, the same for xtrabackup, xbcloud and xbstream."""
         return [f"--fifo-streams={self.fifo_streams}", f"--fifo-dir={self.fifo_dir}"]
@@ -1777,7 +1804,7 @@ class BackupTestHelper:
                 "--backup", f"--target-dir={full_target}_tmp",
                 f"-S{self.socket_path}", f"--datadir={self.datadir}",
                 "--stream=xbstream",
-            ] + self.backup_params.split()
+            ] + self.backup_params.split() + self._fifo_backup_args(backup_type)
 
             full_log = log_file or os.path.join(self.logdir, f"full_backup_{log_date}_log")
             if backup_type in ("cloud", "fifo"):
@@ -1846,7 +1873,7 @@ class BackupTestHelper:
                     f"{self.xb_opt('incremental-basedir')}={base_dir}",
                     f"-S{self.socket_path}", f"--datadir={self.datadir}",
                     "--stream=xbstream",
-                ] + self.backup_params.split()
+                ] + self.backup_params.split() + self._fifo_backup_args(backup_type)
 
                 log_file = os.path.join(self.logdir, f"inc1_backup_{log_date}_log")
                 if backup_type in ("cloud", "fifo"):
@@ -1918,7 +1945,7 @@ class BackupTestHelper:
                         f"{self.xb_opt('incremental-basedir')}={base_dir}",
                         f"-S{self.socket_path}", f"--datadir={self.datadir}",
                         "--stream=xbstream",
-                    ] + self.backup_params.split()
+                    ] + self.backup_params.split() + self._fifo_backup_args(backup_type)
 
                     log_file = os.path.join(self.logdir, f"inc{inc_num}_backup_{log_date}_log")
                     if backup_type in ("cloud", "fifo"):
@@ -1978,6 +2005,8 @@ class BackupTestHelper:
 
         # --- Prepare backups ---
         total_inc = inc_num - 1
+        if KEEP_UNPREPARED_BACKUP:
+            self._keep_unprepared_backup(total_inc)
         print("=>Preparing full backup")
         # Only the last prepare of a chain may skip --apply-log-only; with no
         # incremental backups (full_only, or the load ended before the first

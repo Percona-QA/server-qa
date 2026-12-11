@@ -110,9 +110,16 @@ USE_RR = os.environ.get("USE_RR", "0") == "1"
 # When disabled, the --core-file flag is omitted from all mysqld and xtrabackup commands.
 ENABLE_CORE_DUMP = os.environ.get("ENABLE_CORE_DUMP", "0") == "1"
 CORE_FILE_OPT = "--core-file" if ENABLE_CORE_DUMP else ""
-# Keep each test's backup directory (backups + moved-aside original datadir)
-# after the test for debugging; by default cleanup() removes it to save disk.
-KEEP_BACKUPS = os.environ.get("KEEP_BACKUPS", "0") == "1"
+# KEEP_BACKUPS: keep each test's backup directory (backups + moved-aside
+# original datadir) after the test for debugging; by default cleanup()
+# removes it to save disk.
+#   1           keep it as it is at the end of the test (backups prepared)
+#   unprepared  also copy the full and incremental backups to
+#               <backup_dir>/unprepared before --prepare changes them, so a
+#               failing prepare can be repeated (e.g. for a bug report)
+KEEP_BACKUPS_MODE = os.environ.get("KEEP_BACKUPS", "0").strip().lower()
+KEEP_BACKUPS = KEEP_BACKUPS_MODE in ("1", "unprepared")
+KEEP_UNPREPARED_BACKUP = KEEP_BACKUPS_MODE == "unprepared"
 
 # KMIP Configurations
 KMIP_CONFIGS = {
@@ -168,11 +175,6 @@ FIFO_PARALLEL = int(os.environ.get("FIFO_PARALLEL", "64"))
 # Seconds to wait for the second process of a FIFO pair (xtrabackup after
 # xbcloud put, xbstream after xbcloud get) once the first has exited.
 FIFO_WAIT_TIMEOUT = int(os.environ.get("FIFO_WAIT_TIMEOUT", "600"))
-# KEEP_UNPREPARED_BACKUP=1: take_backup() copies the full and incremental
-# backups to <backup_dir>/unprepared before preparing them, so a failing
-# --prepare can be repeated (e.g. for a bug report). Combine with
-# DISABLE_CLEANUP=1, or cleanup removes backup_dir after the test.
-KEEP_UNPREPARED_BACKUP = os.environ.get("KEEP_UNPREPARED_BACKUP", "0") == "1"
 INSTALL_TYPE = os.environ.get("INSTALL_TYPE", "tarball")  # tarball or package
 ROCKSDB = os.environ.get("ROCKSDB", "enabled")  # enabled or disabled
 BACKUP_USER = os.environ.get("BACKUP_USER", "root")
@@ -1698,9 +1700,9 @@ class BackupTestHelper:
         return ["--register-redo-log-consumer"] if backup_type == "fifo" else []
 
     def _keep_unprepared_backup(self, total_inc: int) -> None:
-        """Copy full and inc1..total_inc to <backup_dir>/unprepared (KEEP_UNPREPARED_BACKUP=1)."""
+        """Copy full and inc1..total_inc to <backup_dir>/unprepared (KEEP_BACKUPS=unprepared)."""
         keep_dir = os.path.join(self.backup_dir, "unprepared")
-        print(f"=>Keeping a copy of the backups before prepare (KEEP_UNPREPARED_BACKUP=1): {keep_dir}")
+        print(f"=>Keeping a copy of the backups before prepare (KEEP_BACKUPS=unprepared): {keep_dir}")
         if os.path.exists(keep_dir):
             shutil.rmtree(keep_dir)
         for name in ["full"] + [f"inc{i}" for i in range(1, total_inc + 1)]:
@@ -4256,7 +4258,7 @@ class BackupTestHelper:
         # CI agents mid-suite (ENOSPC). Logs are in logdir and are kept.
         if os.path.isdir(self.backup_dir):
             if KEEP_BACKUPS:
-                print(f"=>Keeping backup directory (KEEP_BACKUPS=1): {self.backup_dir}")
+                print(f"=>Keeping backup directory (KEEP_BACKUPS={KEEP_BACKUPS_MODE}): {self.backup_dir}")
             else:
                 print(f"=>Removing backup directory: {self.backup_dir}")
                 shutil.rmtree(self.backup_dir, ignore_errors=True)

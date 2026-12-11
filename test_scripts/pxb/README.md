@@ -71,14 +71,6 @@
 
    If `DISABLE_CLEANUP` is not set or is not `1`, cleanup runs as usual.
 
-   **Optional:** To keep the backups as they were before `--prepare` (e.g. to reproduce a prepare failure for a bug report), set:
-
-   ```bash
-   export KEEP_UNPREPARED_BACKUP=1 DISABLE_CLEANUP=1
-   ```
-
-   `take_backup()` then copies the full and incremental backups to `<backup dir>/unprepared/full`, `.../inc1`, … before preparing them. Without `DISABLE_CLEANUP=1` the copy is removed with the backup directory after the test.
-
    **xtrabackup logs and hangs:** xtrabackup runs with a log file (prepare, copy-back, normal backups) write their output to that log while they run, so `tail -f` shows how far a slow or stuck prepare got. If one runs longer than `XTRABACKUP_TIMEOUT` seconds (default `3600`; `0` disables it, and it is off with `USE_RR=1`), the test writes two gdb stack traces, 30 s apart, to `<log>_stacks.txt`, kills xtrabackup and fails. No sudo is needed for gdb: xtrabackup is started so that processes of the same user may attach to it (`prctl(PR_SET_PTRACER_ANY)`), which works with the usual `kernel.yama.ptrace_scope=1`. If plain gdb still cannot attach, `sudo -n gdb` is tried (passwordless sudo only, never prompts); without gdb installed the stack file says so.
 
    ```bash
@@ -93,11 +85,14 @@
 
    When `ENABLE_CORE_DUMP` is unset or not `1`, the tests omit `--core-file` from all `mysqld` and `xtrabackup` commands. This applies to all Python test suites in this directory (`inc_backup_load_tests.py`, `innodb_myrocks_backup_tests.py`, `replication_backup_tests.py`).
 
-   **Optional:** At the end of each test, cleanup removes the test's backup directory (`dbbackup_<test>_<timestamp>`: the last full/incremental backups and the moved-aside original datadir), so a full suite run does not fill the disk. Logs (`backuplogs_*`) are always kept. To keep the backup directories for debugging, set:
+   **Optional:** At the end of each test, cleanup removes the test's backup directory (`dbbackup_<test>_<timestamp>`: the last full/incremental backups and the moved-aside original datadir), so a full suite run does not fill the disk. Logs (`backuplogs_*`) are always kept. To keep the backup directories for debugging, set `KEEP_BACKUPS`:
 
    ```bash
-   export KEEP_BACKUPS=1
+   export KEEP_BACKUPS=1           # keep the backup directory as it is at the end of the test
+   export KEEP_BACKUPS=unprepared  # also keep a copy of the backups from before --prepare
    ```
+
+   `--prepare` changes a backup in place, so the backups kept with `KEEP_BACKUPS=1` are the prepared ones. With `KEEP_BACKUPS=unprepared`, `take_backup()` also copies the full and incremental backups to `<backup dir>/unprepared/full`, `.../inc1`, … before preparing them (one extra copy of each backup), so a failing prepare can be repeated, e.g. for a bug report. The rest of cleanup still runs (server stopped, datadir, keyring configs and KMIP containers removed). To repeat the prepare of a backup encrypted with a keyring component, also set `DISABLE_CLEANUP=1`, which keeps the keyring configuration and the KMIP server too.
 
 2. **Run from the `pxb` directory** so that `test_helper` and `kmip_helper` can be imported:
 

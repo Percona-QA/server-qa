@@ -1815,10 +1815,12 @@ class BackupTestHelper:
         return False
 
     @staticmethod
-    def _log_contains(log_file: str, text: str) -> bool:
+    def _log_contains(log_file: str, text: str, start: int = 0) -> bool:
+        """Whether ``text`` is in ``log_file`` from byte offset ``start`` on (e.g. only the last attempt)."""
         try:
-            with open(log_file, encoding="utf-8", errors="replace") as f:
-                return text in f.read()
+            with open(log_file, "rb") as f:
+                f.seek(start)
+                return text in f.read().decode("utf-8", errors="replace")
         except OSError:
             return False
 
@@ -1845,7 +1847,10 @@ class BackupTestHelper:
             self._reset_fifo_dir()
             # The first attempt starts both logs; retries append to them.
             mode = "w" if attempt == 0 else "a"
+            # Where this attempt's output starts in each log: earlier attempts
+            # stay in the logs for diagnosis, but only this one is checked.
             start = os.path.getsize(backup_log) if attempt and os.path.exists(backup_log) else 0
+            upload_start = os.path.getsize(upload_log) if attempt and os.path.exists(upload_log) else 0
             with open(backup_log, mode) as blog, open(upload_log, mode) as ulog:
                 blog.write(f"Command: {' '.join(backup_cmd)}\nTime: {datetime.now()}\n")
                 ulog.write(f"Command: {' '.join(put_cmd)}\nTime: {datetime.now()}\n")
@@ -1895,7 +1900,7 @@ class BackupTestHelper:
             failed.append(f"xtrabackup exit code {xb_rc}, log: {backup_log}")
         if put is not None and put.returncode != 0:
             failed.append(f"xbcloud put exit code {put.returncode}, log: {upload_log}")
-        elif put is not None and self._log_contains(upload_log, "Upload failed"):
+        elif put is not None and self._log_contains(upload_log, "Upload failed", start=upload_start):
             failed.append(f"xbcloud put reported 'Upload failed', log: {upload_log}")
         if failed:
             pytest.fail(f"ERR: FIFO backup and upload of {label} failed:\n  " + "\n  ".join(failed))

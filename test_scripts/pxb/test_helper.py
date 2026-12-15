@@ -175,6 +175,12 @@ FIFO_PARALLEL = int(os.environ.get("FIFO_PARALLEL", "64"))
 # Seconds to wait for the second process of a FIFO pair (xtrabackup after
 # xbcloud put, xbstream after xbcloud get) once the first has exited.
 FIFO_WAIT_TIMEOUT = int(os.environ.get("FIFO_WAIT_TIMEOUT", "600"))
+# Max seconds for one whole FIFO transfer (xtrabackup + xbcloud put, or
+# xbcloud get + xbstream -x), so a process that stalls with the pipes open
+# cannot block the suite. When reached, the test saves stack traces of the
+# processes still running next to their logs, kills both and fails.
+# Default: XTRABACKUP_TIMEOUT; 0 disables it (also off with USE_RR).
+FIFO_TRANSFER_TIMEOUT = int(os.environ.get("FIFO_TRANSFER_TIMEOUT", str(XTRABACKUP_TIMEOUT)))
 INSTALL_TYPE = os.environ.get("INSTALL_TYPE", "tarball")  # tarball or package
 ROCKSDB = os.environ.get("ROCKSDB", "enabled")  # enabled or disabled
 BACKUP_USER = os.environ.get("BACKUP_USER", "root")
@@ -1033,6 +1039,13 @@ class BackupTestHelper:
             )
         return result
 
+    @staticmethod
+    def _ptrace_launch(cmd: list[str]) -> list[str]:
+        """``cmd`` started through _PTRACE_ANY_LAUNCHER on Linux, so gdb can attach without sudo."""
+        if sys.platform.startswith("linux"):
+            return [sys.executable, "-c", _PTRACE_ANY_LAUNCHER, *cmd]
+        return cmd
+
     def _run_xtrabackup_live(self, cmd: list[str], log_file: str) -> subprocess.CompletedProcess:
         """Run xtrabackup with its output appended to ``log_file`` as it is written.
 
@@ -1042,9 +1055,7 @@ class BackupTestHelper:
         traces (:meth:`_dump_hang_stacks`), kills xtrabackup and fails the test.
         """
         start = os.path.getsize(log_file) if os.path.exists(log_file) else 0
-        launch = cmd
-        if sys.platform.startswith("linux"):
-            launch = [sys.executable, "-c", _PTRACE_ANY_LAUNCHER, *cmd]
+        launch = self._ptrace_launch(cmd)
         timeout = None if (USE_RR or XTRABACKUP_TIMEOUT <= 0) else XTRABACKUP_TIMEOUT
         with open(log_file, "a", encoding="utf-8") as f:
             proc = subprocess.Popen(launch, stdout=f, stderr=subprocess.STDOUT)
@@ -1719,15 +1730,59 @@ class BackupTestHelper:
             shutil.rmtree(self.fifo_dir)
         os.makedirs(self.fifo_dir)
 
-    @staticmethod
-    def _wait_fifo_peer(proc: subprocess.Popen) -> int | None:
-        """Wait up to FIFO_WAIT_TIMEOUT for the other process of a FIFO pair; kill it and return None on timeout."""
+    def _fifo_transfer_wait(
+        self, label: str, first: tuple[str, subprocess.Popen, str], peer: tuple[str, subprocess.Popen, str]
+    ) -> int | None:
+        """Wait for a FIFO transfer: ``first`` (xbcloud) to exit, then its ``peer``.
+
+        ``first`` and ``peer`` are ``(name, process, log_file)``. The whole
+        transfer must end within FIFO_TRANSFER_TIMEOUT: if either process
+        stalls with the pipes open (and the other then blocks on them), the
+        test takes stack traces of the processes still running, kills and
+        reaps both, and fails (:meth:`_abort_fifo_transfer`). After ``first``
+        has exited, ``peer`` gets at most FIFO_WAIT_TIMEOUT more seconds;
+        returns its exit code, or None if it was still running then (it is
+        killed).
+        """
+        timeout = None if (USE_RR or FIFO_TRANSFER_TIMEOUT <= 0) else FIFO_TRANSFER_TIMEOUT
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - time.monotonic())
+
         try:
-            return proc.wait(timeout=FIFO_WAIT_TIMEOUT)
+            first[1].wait(timeout=remaining())
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            self._abort_fifo_transfer(label, timeout, [first, peer])
+        peer_wait = FIFO_WAIT_TIMEOUT if deadline is None else min(FIFO_WAIT_TIMEOUT, remaining())
+        try:
+            return peer[1].wait(timeout=peer_wait)
+        except subprocess.TimeoutExpired:
+            if deadline is not None and remaining() <= 0:
+                self._abort_fifo_transfer(label, timeout, [first, peer])
+            peer[1].kill()
+            peer[1].wait()
             return None
+
+    def _abort_fifo_transfer(self, label: str, timeout: int, procs: list[tuple[str, subprocess.Popen, str]]) -> None:
+        """Stack traces of the processes still running, kill and reap all of ``procs``, fail the test."""
+        running = [(name, proc, log) for name, proc, log in procs if proc.poll() is None]
+        print(f"ERR: FIFO transfer of {label} still running after {timeout}s (FIFO_TRANSFER_TIMEOUT): "
+              f"{', '.join(name for name, _, _ in running)}; taking stack traces")
+        stacks = [self._dump_hang_stacks(proc.pid, log) for _, proc, log in running]
+        for _, proc, _ in running:
+            proc.kill()
+        for name, proc, log in procs:
+            proc.wait()
+            if (name, proc, log) in running:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(f"\n=== Killed by the test: FIFO transfer still running after {timeout}s "
+                            f"(FIFO_TRANSFER_TIMEOUT) ===\n")
+        pytest.fail(
+            f"ERR: FIFO transfer of {label} did not finish within {timeout}s (FIFO_TRANSFER_TIMEOUT); "
+            f"killed {', '.join(name for name, _, _ in running)}.\n  Stack traces: "
+            + ", ".join(stacks) + "\n  Logs: " + ", ".join(log for _, _, log in procs)
+        )
 
     def _wait_for_fifos(self, proc: subprocess.Popen) -> bool:
         """Wait until ``proc`` (xtrabackup --backup) has created its named pipes in ``fifo_dir``.
@@ -1783,12 +1838,13 @@ class BackupTestHelper:
             ulog.write(f"Command: {' '.join(put_cmd)}\nTime: {datetime.now()}\n")
             blog.flush()
             ulog.flush()
-            xb = subprocess.Popen(backup_cmd, stdout=blog, stderr=subprocess.STDOUT)
+            xb = subprocess.Popen(self._ptrace_launch(backup_cmd), stdout=blog, stderr=subprocess.STDOUT)
             put = None
             if self._wait_for_fifos(xb):
-                put = subprocess.Popen(put_cmd, stdout=ulog, stderr=subprocess.STDOUT)
-                put.wait()
-                xb_rc = self._wait_fifo_peer(xb)
+                put = subprocess.Popen(self._ptrace_launch(put_cmd), stdout=ulog, stderr=subprocess.STDOUT)
+                xb_rc = self._fifo_transfer_wait(
+                    label, ("xbcloud put", put, upload_log), ("xtrabackup", xb, backup_log),
+                )
             else:
                 ulog.write("Not started: xtrabackup created no named pipe (see the backup log)\n")
                 xb_rc = xb.returncode
@@ -1832,10 +1888,11 @@ class BackupTestHelper:
             slog.write(f"Command: {' '.join(xbs_cmd)}\nTime: {datetime.now()}\n")
             dlog.flush()
             slog.flush()
-            xbs = subprocess.Popen(xbs_cmd, stdout=slog, stderr=subprocess.STDOUT)
-            get = subprocess.Popen(get_cmd, stdout=dlog, stderr=subprocess.STDOUT)
-            get.wait()
-            xbs_rc = self._wait_fifo_peer(xbs)
+            xbs = subprocess.Popen(self._ptrace_launch(xbs_cmd), stdout=slog, stderr=subprocess.STDOUT)
+            get = subprocess.Popen(self._ptrace_launch(get_cmd), stdout=dlog, stderr=subprocess.STDOUT)
+            xbs_rc = self._fifo_transfer_wait(
+                label, ("xbcloud get", get, download_log), ("xbstream", xbs, stream_log),
+            )
         failed = []
         if get.returncode != 0:
             failed.append(f"xbcloud get exit code {get.returncode}, log: {download_log}")

@@ -954,6 +954,8 @@ Optional:
 export FIFO_STREAMS=30          # named pipes per backup/download (default 30, as in the bash script)
 export FIFO_PARALLEL=64         # xtrabackup --parallel and xbstream -x --parallel (default 64)
 export FIFO_WAIT_TIMEOUT=600    # seconds to wait for xtrabackup/xbstream after xbcloud exits
+export FIFO_TRANSFER_TIMEOUT=3600  # max seconds for one whole FIFO upload or download (default: XTRABACKUP_TIMEOUT);
+                                 # on expiry: stack traces next to the logs, both processes killed, test fails
 export SEAWEEDFS_PORT=9000      # host port of the SeaweedFS S3 gateway
 export SEAWEEDFS_DIR=$HOME/seaweedfs      # data dir and s3.json of a newly created container
 export SEAWEEDFS_IMAGE=chrislusf/seaweedfs:latest

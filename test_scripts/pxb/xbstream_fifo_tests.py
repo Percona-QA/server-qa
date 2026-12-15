@@ -365,6 +365,73 @@ def _pstress_options(test_helper, options: str) -> str:
     return options
 
 
+def _restored_query(test_helper, sql: str) -> list[str]:
+    """Rows (tab-separated lines, no header) of ``sql`` on the restored server; fail the test on an error."""
+    result = subprocess.run(
+        [os.path.join(test_helper.mysqldir, "bin/mysql"), "-uroot", f"-S{test_helper.socket_path}", "-BNe", sql],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        pytest.fail(f"ERR: Query on the restored server failed: {sql}\n{(result.stderr or result.stdout).strip()}")
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
+def _check_restored_pstress_data(test_helper, partitioned: bool = False, encrypted: bool = False) -> None:
+    """Fail unless the restored server has the pstress data the test is about (tests 4-7).
+
+    The pstress tests do not replay the binlog, so the restore is otherwise
+    only checked with CHECK TABLE, which passes on an empty database: a
+    pstress that exited before creating tables would go unnoticed. Requires
+    at least one table in ``test`` and at least one of them with rows, plus,
+    if asked, a partitioned table (``partitioned``) or an encrypted one
+    (``encrypted``). "At least one" because pstress drops and recreates
+    tables while it runs. Checked on the restored server, after the restore:
+    the full backup may start before pstress has loaded much, and what counts
+    is that the backup chain brought the data in.
+    """
+    pstress_log = os.path.join(test_helper.logdir, "pstress", "pstress.log")
+    tables = _restored_query(
+        test_helper,
+        "SELECT TABLE_NAME FROM information_schema.TABLES "
+        "WHERE TABLE_SCHEMA = 'test' AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+    )
+    problems = []
+    non_empty = None
+    for table in tables:
+        if _restored_query(test_helper, f"SELECT COUNT(*) FROM `test`.`{table}`") != ["0"]:
+            non_empty = table
+            break
+    if not tables:
+        problems.append("no tables in database test")
+    elif non_empty is None:
+        problems.append(f"all {len(tables)} tables in database test are empty")
+    summary = [f"{len(tables)} tables in test", f"rows in test.{non_empty}" if non_empty else "no rows"]
+    if partitioned:
+        count = _restored_query(
+            test_helper,
+            "SELECT COUNT(DISTINCT TABLE_NAME) FROM information_schema.PARTITIONS "
+            "WHERE TABLE_SCHEMA = 'test' AND PARTITION_NAME IS NOT NULL",
+        )[0]
+        summary.append(f"{count} partitioned")
+        if count == "0":
+            problems.append("no partitioned table in database test")
+    if encrypted:
+        count = _restored_query(
+            test_helper,
+            "SELECT COUNT(*) FROM information_schema.INNODB_TABLESPACES "
+            "WHERE NAME LIKE 'test/%' AND ENCRYPTION = 'Y'",
+        )[0]
+        summary.append(f"{count} encrypted tablespaces")
+        if count == "0":
+            problems.append("no encrypted table in database test")
+    if problems:
+        pytest.fail(
+            "ERR: The restored server lacks the pstress data this test is about ("
+            + "; ".join(problems) + f"). Did pstress run? See {pstress_log}"
+        )
+    print(f"..Restored data checked: {', '.join(summary)}")
+
+
 # ============================================================================
 # Tests (numbers are the bash script's test numbers)
 # ============================================================================
@@ -403,6 +470,7 @@ def test_fifo_partitioned_tables_backup(test_helper, cloud_params):
     test_helper.initialize_db()
     test_helper.run_load(_pstress_options(test_helper, PSTRESS_PARTITION_OPTIONS))
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params)
+    _check_restored_pstress_data(test_helper, partitioned=True)
 
 
 def test_fifo_keyring_file_backup(test_helper, cloud_params):
@@ -412,6 +480,7 @@ def test_fifo_keyring_file_backup(test_helper, cloud_params):
         backup_type="fifo", cloud_params=cloud_params,
         load_options=_pstress_options(test_helper, PSTRESS_ENCRYPTED_OPTIONS),
     )
+    _check_restored_pstress_data(test_helper, encrypted=True)
 
 
 @pytest.mark.parametrize("vault_type", VAULT_TYPES)
@@ -422,6 +491,7 @@ def test_fifo_kmip_backup(test_helper, cloud_params, vault_type):
         vault_type, backup_type="fifo", cloud_params=cloud_params,
         load_options=_pstress_options(test_helper, PSTRESS_ENCRYPTED_OPTIONS),
     )
+    _check_restored_pstress_data(test_helper, encrypted=True)
 
 
 def test_fifo_encrypted_backup(test_helper, cloud_params):
@@ -449,6 +519,7 @@ def test_fifo_encrypted_backup(test_helper, cloud_params):
     print(f"=>Letting pstress run {ENCRYPTED_BACKUP_DELAY}s before the backup")
     time.sleep(ENCRYPTED_BACKUP_DELAY)
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params, full_only=True)
+    _check_restored_pstress_data(test_helper)
 
 
 if __name__ == "__main__":

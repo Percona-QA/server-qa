@@ -2133,7 +2133,14 @@ class BackupTestHelper:
                 self.process_backup("", self.backup_params, inc_target)
             inc_num = 2  # We took exactly one incremental (inc1)
         else:
-            while self.is_load_running():
+            # At least one incremental, then more while the load runs. When the
+            # full backup outlasts the load (slow FIFO upload/download, a KMIP
+            # cold start), "while load running" alone would take none, and the
+            # test would pass having prepared and restored the full backup only.
+            while inc_num == 1 or self.is_load_running():
+                if inc_num == 1 and not self.is_load_running():
+                    print(f"..The {self.load_tool} load finished before the first incremental backup; "
+                          "taking one incremental backup anyway")
                 print(f"=>Taking incremental backup: {inc_num}")
                 base_dir = full_target if inc_num == 1 else os.path.join(self.backup_dir, f"inc{inc_num - 1}")
                 inc_target = os.path.join(self.backup_dir, f"inc{inc_num}")

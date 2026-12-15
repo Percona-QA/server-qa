@@ -128,6 +128,9 @@ def start_seaweedfs() -> bool:
         print(".", end="", flush=True)
         time.sleep(1)
     logs = _docker("logs", SEAWEEDFS_CONTAINER)
+    # This fails the cloud_params fixture before its yield, so its teardown
+    # does not run: stop a container started here now, or it keeps the port.
+    release_seaweedfs(started)
     pytest.fail(f"ERR: SeaweedFS failed to become ready in {SEAWEEDFS_READY_TIMEOUT}s.\n"
                 f"{logs.stdout}{logs.stderr}")
     return started
@@ -137,6 +140,12 @@ def stop_seaweedfs() -> None:
     if _seaweedfs_state() == "running":
         print("Stopping SeaweedFS container...")
         _docker("stop", SEAWEEDFS_CONTAINER)
+
+
+def release_seaweedfs(started: bool) -> None:
+    """Stop the container if ``started`` (this module started it), unless KEEP_SEAWEEDFS=1."""
+    if started and os.environ.get("KEEP_SEAWEEDFS") != "1":
+        stop_seaweedfs()
 
 
 def seaweedfs_cloud_params() -> str:
@@ -196,8 +205,7 @@ def cloud_params(fifo_supported):
         pytest.skip("docker is required to run the SeaweedFS S3 server")
     started = start_seaweedfs()
     yield seaweedfs_cloud_params()
-    if started and os.environ.get("KEEP_SEAWEEDFS") != "1":
-        stop_seaweedfs()
+    release_seaweedfs(started)
 
 
 @pytest.fixture(scope="function")

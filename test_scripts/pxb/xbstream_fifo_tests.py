@@ -62,8 +62,18 @@ def _docker(*args: str, check: bool = False) -> subprocess.CompletedProcess:
 
 
 def _seaweedfs_state() -> str | None:
-    """Return "running", "stopped", or None when there is no SeaweedFS container."""
+    """Return "running", "stopped", or None when there is no SeaweedFS container.
+
+    Raises RuntimeError when ``docker ps`` fails (daemon down, no access to
+    the Docker socket, ...): its empty output must not be taken for "no
+    container", or start_seaweedfs() would wipe SEAWEEDFS_DIR/data that an
+    existing container may be using.
+    """
     names = _docker("ps", "-a", "--filter", f"name=^{SEAWEEDFS_CONTAINER}$", "--format", "{{.Names}} {{.State}}")
+    if names.returncode != 0:
+        raise RuntimeError(
+            f"docker ps failed (exit code {names.returncode}): {(names.stderr or names.stdout).strip()}"
+        )
     for line in names.stdout.splitlines():
         name, _, state = line.partition(" ")
         if name == SEAWEEDFS_CONTAINER:
@@ -90,7 +100,10 @@ def start_seaweedfs() -> bool:
     with an empty data directory and the admin/password S3 identity.
     Returns True when this call started the container (so the caller stops it).
     """
-    state = _seaweedfs_state()
+    try:
+        state = _seaweedfs_state()
+    except RuntimeError as exc:
+        pytest.fail(f"ERR: Cannot check for an existing SeaweedFS container: {exc}")
     started = state != "running"
     if state == "running":
         print("SeaweedFS is already running.")
@@ -137,7 +150,12 @@ def start_seaweedfs() -> bool:
 
 
 def stop_seaweedfs() -> None:
-    if _seaweedfs_state() == "running":
+    try:
+        running = _seaweedfs_state() == "running"
+    except RuntimeError as exc:
+        print(f"Warning: cannot check the SeaweedFS container, not stopping it: {exc}")
+        return
+    if running:
         print("Stopping SeaweedFS container...")
         _docker("stop", SEAWEEDFS_CONTAINER)
 

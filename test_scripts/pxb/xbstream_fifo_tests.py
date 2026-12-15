@@ -184,14 +184,24 @@ ENCRYPTED_BACKUP_DELAY = 60
 
 @pytest.fixture(scope="module")
 def fifo_supported():
-    """Skip the module unless this xtrabackup has the FIFO data sink (PXB >= 8.0.33-28)."""
+    """Skip the module unless this xtrabackup has the FIFO data sink (PXB >= 8.0.33-28).
+
+    Skips only after a successful probe: if ``xtrabackup --help`` fails
+    (missing shared library, crash) without listing ``--fifo-streams``, the
+    test fails with its output instead of silently skipping the whole suite.
+    The option in the output is enough, whatever the exit code of --help.
+    """
     xtrabackup = os.path.join(XTRABACKUP_DIR, "xtrabackup")
     try:
         result = subprocess.run([xtrabackup, "--help"], capture_output=True, text=True, check=False)
     except OSError as exc:
         pytest.fail(f"ERR: Cannot run {xtrabackup}: {exc}")
-    if "--fifo-streams" not in (result.stdout or "") + (result.stderr or ""):
-        pytest.skip(f"{xtrabackup} has no --fifo-streams option (xbstream FIFO data sink needs PXB >= 8.0.33-28)")
+    output = (result.stdout or "") + (result.stderr or "")
+    if "--fifo-streams" in output:
+        return
+    if result.returncode != 0:
+        pytest.fail(f"ERR: {xtrabackup} --help failed (exit code {result.returncode}):\n{output}")
+    pytest.skip(f"{xtrabackup} has no --fifo-streams option (xbstream FIFO data sink needs PXB >= 8.0.33-28)")
 
 
 @pytest.fixture(scope="module")

@@ -77,6 +77,14 @@
    export XTRABACKUP_TIMEOUT=1800
    ```
 
+   **Optional:** To raise the number of tablespace files `xtrabackup --prepare` keeps open (`--innodb-open-files`, default 300), set:
+
+   ```bash
+   export XTRABACKUP_PREPARE_OPEN_FILES=2048
+   ```
+
+   It is added to every prepare of every suite. `xbstream_fifo_tests.py` sets 2048 by default for PXB 9.7 (see there).
+
    **Optional:** Core dumps from `mysqld` and `xtrabackup` are disabled by default. To enable them (e.g. for debugging crashes), set:
 
    ```bash
@@ -962,6 +970,8 @@ export SEAWEEDFS_IMAGE=chrislusf/seaweedfs:latest
 export FIFO_S3_BUCKET=my-bucket
 export KEEP_SEAWEEDFS=1         # leave the container running after the tests
 ```
+
+**PXB 9.7 prepare workaround (TODO, PXB bug not yet filed):** with PXB 9.7, the suite prepares with `--innodb-open-files=2048` unless `XTRABACKUP_PREPARE_OPEN_FILES` is set. With the default 300, the prepare of an incremental backup with more tablespaces than that (504 with the 500 sysbench tables) deadlocks in redo apply and logs `Trying to open a file for N seconds. Configuration only allows for 300 open files` forever; PXB 8.4.0-8 prepares the same backup fine. Remove the workaround (`PXB97_PREPARE_OPEN_FILES` in the script) once PXB is fixed; to reproduce the bug meanwhile, run with `XTRABACKUP_PREPARE_OPEN_FILES=300`.
 
 For the KMIP tests, the vault types come from `KMIP_CONFIGS` in `test_helper.py` (currently `pykmip`, `fortanix`); Fortanix variants need `FORTANIX_EMAIL` and `FORTANIX_PASSWORD`, as in `inc_backup_load_tests.py`. The bash script also ran a `hashicorp` variant; it is not enabled yet because `kmip_helper.py` cannot start HashiCorp Vault KMIP correctly yet (it runs the Python setup script with `bash` and passes no license).
 

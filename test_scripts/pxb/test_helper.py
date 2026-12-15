@@ -120,6 +120,10 @@ CORE_FILE_OPT = "--core-file" if ENABLE_CORE_DUMP else ""
 KEEP_BACKUPS_MODE = os.environ.get("KEEP_BACKUPS", "0").strip().lower()
 KEEP_BACKUPS = KEEP_BACKUPS_MODE in ("1", "unprepared")
 KEEP_UNPREPARED_BACKUP = KEEP_BACKUPS_MODE == "unprepared"
+# XTRABACKUP_PREPARE_OPEN_FILES=N: add --innodb-open-files=N to every
+# xtrabackup --prepare (_prepare_args_for_pxb_version). Unset: xtrabackup's
+# default (300). A suite can also set BackupTestHelper.prepare_open_files.
+XTRABACKUP_PREPARE_OPEN_FILES = os.environ.get("XTRABACKUP_PREPARE_OPEN_FILES", "").strip()
 
 # KMIP Configurations
 KMIP_CONFIGS = {
@@ -610,6 +614,10 @@ class BackupTestHelper:
         self.replay_binlog: bool = True
         # Number of named pipes for backup_type="fifo" (see FIFO_STREAMS).
         self.fifo_streams: int = FIFO_STREAMS
+        # --innodb-open-files for --prepare (see XTRABACKUP_PREPARE_OPEN_FILES); None = default.
+        self.prepare_open_files: int | None = (
+            int(XTRABACKUP_PREPARE_OPEN_FILES) if XTRABACKUP_PREPARE_OPEN_FILES else None
+        )
         self.kmip_helper: KMIPHelper | None = None
 
         # KMS configuration
@@ -785,7 +793,11 @@ class BackupTestHelper:
         return "0.0.0", 0
 
     def _prepare_args_for_pxb_version(self, prepare_params: str) -> list[str]:
-        """Split ``prepare_params`` and append PXB-version-specific prepare flags (e.g. ``--check-tables`` on PXB >= 8.4.0-6)."""
+        """Split ``prepare_params`` and append the prepare flags every prepare gets.
+
+        ``--check-tables`` on PXB >= 8.4.0-6, and ``--innodb-open-files`` when
+        ``prepare_open_files`` is set (XTRABACKUP_PREPARE_OPEN_FILES).
+        """
         args = prepare_params.split() if prepare_params else []
         if self.xtrabackup_version_normalized is None:
             self.xtrabackup_version, self.xtrabackup_version_normalized = (
@@ -797,6 +809,10 @@ class BackupTestHelper:
             and "--check-tables" not in args
         ):
             args.append("--check-tables")
+        if self.prepare_open_files and not any(
+            a.startswith(("--innodb-open-files", "--innodb_open_files")) for a in args
+        ):
+            args.append(f"--innodb-open-files={self.prepare_open_files}")
         return args
 
     def redo_size_opt(self, size) -> str:

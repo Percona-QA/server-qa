@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 Percona LLC
 # Debug + ASan + coverage-instrumented 9.7 server for SQL-layer fuzzing.  Build dir is a sibling of bld_debug (untracked, the source tree stays clean).
 #   -fsanitize-coverage=trace-pc  every edge calls __sanitizer_cov_trace_pc, which libcovrt.so provides (see covrt.c); every executable is linked against it.
 SRC=${PS_SRC:?set PS_SRC to a Percona Server source tree}

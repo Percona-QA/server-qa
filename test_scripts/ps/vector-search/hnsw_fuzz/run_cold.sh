@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 Percona LLC
 # cold-start storms: ASan/UBSan/asserts and TSan, three modes, 8 and 16 threads, several row counts and M
 cd "$(dirname "$0")"
 export ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 TSAN_OPTIONS="exitcode=66:report_signal_unsafe=0:second_deadlock_stack=0"

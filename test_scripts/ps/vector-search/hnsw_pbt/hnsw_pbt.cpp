@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Percona LLC
 // Spike: property-based testing of vector-common/hnsw.h WITHOUT a server.
 //
 // Property under test (the one the known graph-quality problems violate): every node that was inserted is reachable from the

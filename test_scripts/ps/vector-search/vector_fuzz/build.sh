@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 Percona LLC
 # GCC only.  Builds the REAL vector-common/vector_conversion.cc and vector_distance.cc (the latter with -ffp-contract=off, exactly as the server does, so that every SIMD tier is
 # bit-identical) plus the server's String class, with ASan + UBSan and trace-pc coverage, and links the build tree's libmysys / libstrings / libmytime.
 #   PS_SRC=<source tree>  PS_BLD=<build dir of that tree>     (both required)

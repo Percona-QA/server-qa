@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 Percona LLC
 # Negative control for the fuzzer: plant one bug in a COPY of vector-common, build a mutant binary, and require the fuzzer to find it.
 #   mutate.sh NAME FILE 'sed expression'  TARGET     (e.g. mutate.sh d1 vector_distance.cc 's/for (uint32_t w = W \/ 2;/for (uint32_t w = W \/ 4;/' distance)
 set -e

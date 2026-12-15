@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Percona LLC
 """Structure-aware SQL generator for fuzzing the SQL layer around VECTOR columns and the HNSW index.
 
 Every production wraps its text in a marked span  \\x01name\\x02 ... \\x03 , so a program (a list of statements) is a tree stored as plain text.

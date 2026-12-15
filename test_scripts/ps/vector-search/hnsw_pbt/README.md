@@ -31,3 +31,5 @@ The main property: **every inserted node is reachable from the entry point over 
 | `mixed <family> <N> <M> <insert threads> <search threads> [reps]` | Searches that run while rows are inserted. |
 
 A failing property is a finding about the tree you built against, not a defect of the tool: for example `ticket` reports unreachable ids on a tree that still has the known graph-quality problem and none on a tree that fixed it.
+
+Copyright (c) 2026 Percona LLC

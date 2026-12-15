@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Percona LLC
 # Vector-search test tools: dense fuzzing harnesses, not product code.
 # Inherits the repository settings (py39 target) and relaxes four style-only rules that
 # the harnesses use on purpose. Every rule that finds a real defect stays on.

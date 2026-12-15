@@ -53,3 +53,5 @@ Environment:
 | `fault` | as `mixed` | Plus a one-shot load error armed at a random call: if it fired, some caller saw an error. |
 
 `run_cold.sh` runs the whole matrix (three modes, 8 and 16 threads, several sizes) and writes `cold.out`.
+
+Copyright (c) 2026 Percona LLC

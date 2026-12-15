@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Percona LLC
 // Cold-start concurrency for vector-common/hnsw.h: a graph is built and "persisted", then reloaded (init_from_entry_point: only the entry point is loaded,
 // every other node is a lazy stub) and hit by many threads at the same moment, so that nodes are loaded concurrently by searches and inserts.
 //

@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 Percona LLC
 # Smoke test for the vector-search tools: build each one in a scratch copy and run it briefly.
 # Takes a few minutes, mostly compiling. Leaves the checkout untouched.
 #

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Percona LLC
 """Coverage-guided fuzzing of the SERVER's SQL layer around VECTOR columns / the HNSW index.
 
   server_fuzz.py --out DIR [--worker N] [--seconds S] [--build BLD]      one worker = one private server + one fuzz loop

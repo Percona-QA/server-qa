@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Percona LLC
 // Coverage-guided fuzzer for the server's vector string conversion and distance functions (vector-common/vector_conversion.cc, vector_distance.cc).
 // GCC only (no AFL++ / libFuzzer): the engine is the one from ../hnsw_fuzz/hnsw_fuzz.cpp (trace-pc edge bitmap, one fork per input, minimising).
 //

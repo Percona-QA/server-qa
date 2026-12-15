@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 Percona LLC
 # run_workers.sh OUTDIR N SECONDS [extra server_fuzz.py args]   N workers, each with a private instrumented server, importing each other's queues
 OUT=$1; N=$2; S=$3; shift 3
 mkdir -p "$OUT"

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Percona LLC
 """Data shape x operation grid for the HNSW vector index, at the SQL level, with the own-vector oracle in every cell.
 
   shapes      line, lattice, ticket (a previously reported table, RAND(n+i)), dups5, dups40, outlier, clusters, sift (real SIFT-128), minilm (real MiniLM-384)

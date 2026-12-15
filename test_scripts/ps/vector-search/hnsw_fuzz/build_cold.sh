@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright (c) 2026 Percona LLC
 # Cold-start storm builds: asserts ON; ASan+UBSan and TSan variants (TSan: run with  setarch x86_64 -R ./cold_start_storm_tsan ...)
 S=${PS_SRC:?set PS_SRC to a Percona Server source tree}
 INC="-I$S -I$S/include -I$S/extra/unordered_dense/unordered_dense-4.4.0/include"

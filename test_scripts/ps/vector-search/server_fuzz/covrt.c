@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Percona LLC
 #define _GNU_SOURCE
 /* Coverage runtime for GCC -fsanitize-coverage=trace-pc, AFL-style edge map in a shared file.
  *   FUZZ_COV_FILE=/path   the 1 MiB bitmap lives in that file (mmap MAP_SHARED); a fuzzer process maps the same file, zeroes it before an input and reads it after.

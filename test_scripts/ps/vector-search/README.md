@@ -87,3 +87,5 @@ Build outputs (`hnsw_pbt`, `hnsw_fuzz`, `vector_fuzz`, `*.o`, `libcovrt.so`) and
 ## For contributors: lint
 
 `ruff.toml` in this directory extends the repository settings and relaxes a few style-only rules that the harnesses use on purpose (printf-style formatting, a fuzz loop that must survive any exception from the server under test). Every rule that finds a real defect stays on.
+
+Copyright (c) 2026 Percona LLC

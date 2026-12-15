@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Percona LLC
 """Turn MySQL's own test suite (mysql-test/t/*.test) into seed programs for server_fuzz.py: windows of consecutive SQL statements from one test, so a CREATE and the statements that use it stay together.
 Only statements that cannot damage a long-lived server are kept (no GLOBAL / PERSIST, no DROP DATABASE, users, events, files, sleeps, shutdown ...).
   mtr_seed_extract.py OUTDIR [--per-file 3] [--window 5] [--max 8000]     -> OUTDIR/w1/queue/*.prog, usable with  server_fuzz.py --seed-dir OUTDIR"""

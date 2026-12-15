@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Percona LLC
 // Coverage-guided fuzzer for vector-common/hnsw.h, built with GCC only (no libFuzzer / AFL needed).
 //
 //   target   run_target(bytes): the bytes are decoded into index operations (insert, duplicate, line, lattice, search, streaming search,

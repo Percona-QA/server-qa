@@ -43,3 +43,5 @@ With a non-instrumented build the loop still runs, with no coverage feedback (bl
 `shape_op_grid.py` and `engine_lib.py` start and stop the private servers (`Srv`, `Eng`); only the process handle the tool itself created is ever signalled. `shape_op_grid.py` is also a tool on its own: a grid of nine data shapes against twelve operations at the SQL level, with an own-vector check in every cell (`--shapes`, `--ops`, `--rows`, `--trials`, `--out`). The `sift` and `minilm` shapes read real embeddings from `$VECTOR_POOLS` (`sift128_rand.vec`, `minilm384.vec`); the other shapes need no data files.
 
 Environment: `SCRATCH` (where private servers keep their data directories; default the system temp directory), `ENG_SOCK_DIR` (put the unix sockets elsewhere, for example when the scratch directory is a FUSE mount), `MARIADB_DIR` (only for MariaDB comparisons).
+
+Copyright (c) 2026 Percona LLC

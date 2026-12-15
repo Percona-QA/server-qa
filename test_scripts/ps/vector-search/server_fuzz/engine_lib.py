@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Percona LLC
 """Tiny shared harness: start a private Percona (vector-mvp build) or MariaDB 11.8.5 server, run SQL, stop it.
 Only the Popen handle this process created is ever signalled."""
 

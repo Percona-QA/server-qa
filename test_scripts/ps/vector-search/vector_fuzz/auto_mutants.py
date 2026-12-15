@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Percona LLC
 """Automatic mutation test of vector_fuzz: generate mechanical mutants of vector_distance.cc and vector_conversion.cc, build each as its own fuzzer binary and
 require the fuzzer to find it. A survivor is either a gap in the oracles or an equivalent mutant (judge by reading the diff).
 

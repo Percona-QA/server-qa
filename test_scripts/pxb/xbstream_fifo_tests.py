@@ -290,11 +290,12 @@ def _require_sysbench() -> None:
         pytest.fail("ERROR: sysbench is not installed (tests 1-3 load data with sysbench)")
 
 
-def _sysbench_read_write(test_helper) -> None:
+def _sysbench_read_write(test_helper) -> subprocess.Popen:
     """Start sysbench oltp_read_write in the background, as the bash script did.
 
     --table-size keeps the updated/deleted/re-inserted ids within the prepared
-    rows (the bash script left it at sysbench's default of 10000).
+    rows (the bash script left it at sysbench's default of 10000). Returns the
+    process, for _check_sysbench() once the backups are done.
     """
     print(f"=>Run sysbench oltp_read_write ({SYSBENCH_THREADS} threads, {SYSBENCH_SECONDS}s)")
     cmd = [
@@ -305,19 +306,45 @@ def _sysbench_read_write(test_helper) -> None:
         f"--table-size={test_helper.table_size}", f"--time={SYSBENCH_SECONDS}",
         "--report-interval=1", "--events=1870000000", "--db-ps-mode=disable", "run",
     ]
-    test_helper.run_command(cmd, check=False, background=True,
-                            log_file=os.path.join(test_helper.logdir, "sysbench_run.log"))
+    return test_helper.run_command(cmd, check=False, background=True,
+                                   log_file=os.path.join(test_helper.logdir, "sysbench_run.log"))
 
 
-def _init_sysbench(test_helper, backup_params: str) -> None:
-    """Tests 1-3: server without keyring, sysbench prepare, then the read/write load."""
+def _check_sysbench(test_helper, proc: subprocess.Popen) -> None:
+    """Fail if the background sysbench load did not run to its end.
+
+    Without this, a sysbench that aborted early (lost connection, SQL error)
+    would go unnoticed and the test would pass having backed up idle tables.
+    take_backup() waits for the load to finish before its restore, so sysbench
+    has normally exited by now; it gets SYSBENCH_SECONDS more at most.
+    """
+    log = os.path.join(test_helper.logdir, "sysbench_run.log")
+    try:
+        rc = proc.wait(timeout=SYSBENCH_SECONDS)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        pytest.fail(f"ERR: sysbench oltp_read_write still running long after the backups (killed). Log: {log}")
+    if rc != 0:
+        try:
+            with open(log, encoding="utf-8", errors="replace") as f:
+                tail = "".join(f.readlines()[-15:])
+        except OSError:
+            tail = ""
+        pytest.fail(f"ERR: sysbench oltp_read_write exited with code {rc}, so the backups did not run "
+                    f"under the intended load. Log: {log}\n{tail}")
+    print("..sysbench oltp_read_write load completed successfully")
+
+
+def _init_sysbench(test_helper, backup_params: str) -> subprocess.Popen:
+    """Tests 1-3: server without keyring, sysbench prepare, then the read/write load (returned)."""
     _require_sysbench()
     test_helper.mysqld_options = _default_mysqld_options()
     test_helper.backup_params = backup_params
     test_helper.prepare_params = CORE_FILE_OPT
     test_helper.restore_params = ""
     test_helper.initialize_db()
-    _sysbench_read_write(test_helper)
+    return _sysbench_read_write(test_helper)
 
 
 def _use_pstress(test_helper) -> None:
@@ -344,23 +371,26 @@ def _pstress_options(test_helper, options: str) -> str:
 
 def test_fifo_full_backup(test_helper, cloud_params):
     """1. Full backup through FIFO streams under sysbench read/write load: upload, download, prepare, restore."""
-    _init_sysbench(test_helper, _backup_params(test_helper))
+    load = _init_sysbench(test_helper, _backup_params(test_helper))
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params, full_only=True)
+    _check_sysbench(test_helper, load)
 
 
 def test_fifo_incremental_backup(test_helper, cloud_params):
     """2. Full and incremental backups through FIFO streams while the sysbench load runs."""
-    _init_sysbench(test_helper, _backup_params(test_helper, parallel=False))
+    load = _init_sysbench(test_helper, _backup_params(test_helper, parallel=False))
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params)
+    _check_sysbench(test_helper, load)
 
 
 def test_fifo_compressed_backup(test_helper, cloud_params):
     """3. zstd-compressed full backup through FIFO streams under sysbench load; decompressed after download."""
-    _init_sysbench(
+    load = _init_sysbench(
         test_helper,
         _backup_params(test_helper, "--compress=zstd --compress-zstd-level=19 --compress-threads=10"),
     )
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params, full_only=True)
+    _check_sysbench(test_helper, load)
 
 
 def test_fifo_partitioned_tables_backup(test_helper, cloud_params):

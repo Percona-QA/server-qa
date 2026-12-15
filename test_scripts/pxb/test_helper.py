@@ -1012,11 +1012,7 @@ class BackupTestHelper:
                 break
 
             combined = (result.stdout or "") + "\n" + (result.stderr or "")
-            cold_start = (
-                "MY-013714" in combined
-                and "Encryption can't find master key" in combined
-            )
-            if not cold_start:
+            if not self._is_keyring_cold_start(combined):
                 break
 
             attempt += 1
@@ -1038,6 +1034,15 @@ class BackupTestHelper:
                 result.returncode, cmd, output=result.stdout, stderr=result.stderr
             )
         return result
+
+    @staticmethod
+    def _is_keyring_cold_start(output: str) -> bool:
+        """Whether xtrabackup output shows the transient Fortanix KMIP cold-start failure.
+
+        Only this exact pair of messages is retried (XTRABACKUP_KEYRING_RETRY),
+        so genuine xtrabackup failures are not hidden.
+        """
+        return "MY-013714" in output and "Encryption can't find master key" in output
 
     @staticmethod
     def _ptrace_launch(cmd: list[str]) -> list[str]:
@@ -1827,27 +1832,58 @@ class BackupTestHelper:
         ``xbcloud put`` reads them in parallel. xtrabackup is started first, in
         the background, and ``xbcloud put`` once xtrabackup has created the
         pipes (see :meth:`_wait_for_fifos`). Both exit codes are checked, and
-        an "Upload failed" message in the xbcloud log also fails.
+        an "Upload failed" message in the xbcloud log also fails. Like
+        run_command(), a backup that fails on the transient Fortanix KMIP
+        cold start is retried (XTRABACKUP_KEYRING_RETRY times, after deleting
+        any partial upload); the logs keep every attempt.
         """
-        self._reset_fifo_dir()
         xbcloud = os.path.join(self.xtrabackup_dir, "xbcloud")
         backup_cmd = xb_cmd + self._fifo_params()
         put_cmd = [xbcloud, "put"] + cloud_params.split() + self._fifo_params() + [name]
-        with open(backup_log, "w") as blog, open(upload_log, "w") as ulog:
-            blog.write(f"Command: {' '.join(backup_cmd)}\nTime: {datetime.now()}\n")
-            ulog.write(f"Command: {' '.join(put_cmd)}\nTime: {datetime.now()}\n")
-            blog.flush()
-            ulog.flush()
-            xb = subprocess.Popen(self._ptrace_launch(backup_cmd), stdout=blog, stderr=subprocess.STDOUT)
-            put = None
-            if self._wait_for_fifos(xb):
-                put = subprocess.Popen(self._ptrace_launch(put_cmd), stdout=ulog, stderr=subprocess.STDOUT)
-                xb_rc = self._fifo_transfer_wait(
-                    label, ("xbcloud put", put, upload_log), ("xtrabackup", xb, backup_log),
-                )
-            else:
-                ulog.write("Not started: xtrabackup created no named pipe (see the backup log)\n")
-                xb_rc = xb.returncode
+        attempt = 0
+        while True:
+            self._reset_fifo_dir()
+            # The first attempt starts both logs; retries append to them.
+            mode = "w" if attempt == 0 else "a"
+            start = os.path.getsize(backup_log) if attempt and os.path.exists(backup_log) else 0
+            with open(backup_log, mode) as blog, open(upload_log, mode) as ulog:
+                blog.write(f"Command: {' '.join(backup_cmd)}\nTime: {datetime.now()}\n")
+                ulog.write(f"Command: {' '.join(put_cmd)}\nTime: {datetime.now()}\n")
+                blog.flush()
+                ulog.flush()
+                xb = subprocess.Popen(self._ptrace_launch(backup_cmd), stdout=blog, stderr=subprocess.STDOUT)
+                put = None
+                if self._wait_for_fifos(xb):
+                    put = subprocess.Popen(self._ptrace_launch(put_cmd), stdout=ulog, stderr=subprocess.STDOUT)
+                    xb_rc = self._fifo_transfer_wait(
+                        label, ("xbcloud put", put, upload_log), ("xtrabackup", xb, backup_log),
+                    )
+                else:
+                    ulog.write("Not started: xtrabackup created no named pipe (see the backup log)\n")
+                    xb_rc = xb.returncode
+            # Same retry as run_command(): xtrabackup failed on the transient
+            # Fortanix KMIP cold start (MY-013714 + "Encryption can't find master key").
+            if xb_rc in (0, None) or attempt >= XTRABACKUP_KEYRING_RETRY:
+                break
+            with open(backup_log, "rb") as f:
+                f.seek(start)
+                if not self._is_keyring_cold_start(f.read().decode("utf-8", errors="replace")):
+                    break
+            attempt += 1
+            notice = (f"=== FIFO backup retry {attempt}/{XTRABACKUP_KEYRING_RETRY} (Fortanix KMIP cold-start "
+                      f"detected; sleeping {XTRABACKUP_KEYRING_RETRY_DELAY}s before retry) ===")
+            print(notice)
+            with open(backup_log, "a") as blog, open(upload_log, "a") as ulog:
+                blog.write(f"\n{notice}\n")
+                ulog.write(f"\n{notice}\n")
+                if put is not None:
+                    # Drop what the failed attempt uploaded: xbcloud put does not
+                    # overwrite an existing backup of the same name.
+                    ulog.write(f"Deleting the partial upload of {name} before the retry\n")
+                    ulog.flush()
+                    subprocess.run([xbcloud, "delete"] + cloud_params.split() + [name],
+                                   stdout=ulog, stderr=subprocess.STDOUT, check=False)
+            time.sleep(XTRABACKUP_KEYRING_RETRY_DELAY)
         failed = []
         if put is None:
             how = f"exit code {xb_rc}" if xb_rc is not None and xb_rc >= 0 else f"killed after {FIFO_WAIT_TIMEOUT}s"

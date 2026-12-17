@@ -1,0 +1,18 @@
+# Copyright (c) 2026 Percona LLC
+# Vector-search test tools: dense fuzzing harnesses, not product code.
+# Inherits the repository settings (py39 target) and relaxes four style-only rules that
+# the harnesses use on purpose. Every rule that finds a real defect stays on.
+extend = "../../../ruff.toml"
+
+[lint]
+ignore = [
+    "UP031",   # printf-style formatting is used throughout (the C++ tools print the same way)
+    "SIM115",  # short-lived open() without a context manager in one-shot scripts
+    "BLE001",  # the fuzz loop must survive any exception from the server under test
+    "S110",    # try/except/pass around best-effort cleanup of the server under test
+]
+
+[lint.per-file-ignores]
+# These two parse arguments and set os.environ (or sys.path) BEFORE importing the helper modules, which read the environment at import time.
+"server_fuzz/server_fuzz.py" = ["E402"]
+"server_fuzz/shape_op_grid.py" = ["E402"]

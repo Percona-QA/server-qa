@@ -1,0 +1,13 @@
+# build outputs of the C++ tools (each build.sh writes next to its sources)
+hnsw_pbt/hnsw_pbt
+hnsw_fuzz/hnsw_fuzz
+hnsw_fuzz/hnsw_fuzz_ndebug
+hnsw_fuzz/hnsw_fuzz_tsan
+hnsw_fuzz/cold_start_storm_*
+vector_fuzz/vector_fuzz
+vector_fuzz/*.o
+server_fuzz/libcovrt.so
+# campaign output
+out*/
+runs*/
+cold.out

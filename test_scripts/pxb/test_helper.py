@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -77,6 +78,26 @@ WRITERS_QUIESCE_TIMEOUT = int(os.environ.get("WRITERS_QUIESCE_TIMEOUT", "600"))
 # run_command() retries those (and only those) failures automatically.
 XTRABACKUP_KEYRING_RETRY = int(os.environ.get("XTRABACKUP_KEYRING_RETRY", "2"))
 XTRABACKUP_KEYRING_RETRY_DELAY = int(os.environ.get("XTRABACKUP_KEYRING_RETRY_DELAY", "5"))
+# Max seconds one xtrabackup run started by run_command() with a log file
+# (prepare, copy-back, normal backups) may take. When it is reached the test
+# saves gdb stack traces of xtrabackup next to its log, kills it and fails, so
+# a hang cannot block a run for hours. 0 disables the timeout (also off with USE_RR).
+XTRABACKUP_TIMEOUT = int(os.environ.get("XTRABACKUP_TIMEOUT", "3600"))
+# Seconds between the two stack traces taken of a hung xtrabackup: identical
+# stacks mean a real hang rather than slow progress.
+HANG_STACK_INTERVAL = 30
+# Started through this launcher, xtrabackup allows any process of the same
+# user to ptrace it (prctl PR_SET_PTRACER_ANY) before it execs. With Yama
+# ptrace_scope=1 (Ubuntu/Debian default) gdb can then attach to it without
+# sudo; otherwise only its parent could. The setting survives exec.
+_PTRACE_ANY_LAUNCHER = (
+    "import ctypes, os, sys\n"
+    "try:\n"
+    "    ctypes.CDLL(None, use_errno=True).prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "os.execvp(sys.argv[1], sys.argv[1:])\n"
+)
 TEST_BASE_DIR = os.environ.get("TEST_BASE_DIR", os.path.join(HOME, "inc_backup_load_tests"))
 XTRABACKUP_DIR = os.environ.get("XTRABACKUP_DIR", os.path.join(HOME, "pxb-9.1/bld_9.1/install/bin"))
 MYSQLDIR = os.environ.get("MYSQLDIR", os.path.join(HOME, "mysql-9.1/bld_9.1/install"))
@@ -89,9 +110,20 @@ USE_RR = os.environ.get("USE_RR", "0") == "1"
 # When disabled, the --core-file flag is omitted from all mysqld and xtrabackup commands.
 ENABLE_CORE_DUMP = os.environ.get("ENABLE_CORE_DUMP", "0") == "1"
 CORE_FILE_OPT = "--core-file" if ENABLE_CORE_DUMP else ""
-# Keep each test's backup directory (backups + moved-aside original datadir)
-# after the test for debugging; by default cleanup() removes it to save disk.
-KEEP_BACKUPS = os.environ.get("KEEP_BACKUPS", "0") == "1"
+# KEEP_BACKUPS: keep each test's backup directory (backups + moved-aside
+# original datadir) after the test for debugging; by default cleanup()
+# removes it to save disk.
+#   1           keep it as it is at the end of the test (backups prepared)
+#   unprepared  also copy the full and incremental backups to
+#               <backup_dir>/unprepared before --prepare changes them, so a
+#               failing prepare can be repeated (e.g. for a bug report)
+KEEP_BACKUPS_MODE = os.environ.get("KEEP_BACKUPS", "0").strip().lower()
+KEEP_BACKUPS = KEEP_BACKUPS_MODE in ("1", "unprepared")
+KEEP_UNPREPARED_BACKUP = KEEP_BACKUPS_MODE == "unprepared"
+# XTRABACKUP_PREPARE_OPEN_FILES=N: add --innodb-open-files=N to every
+# xtrabackup --prepare (_prepare_args_for_pxb_version). Unset: xtrabackup's
+# default (300). A suite can also set BackupTestHelper.prepare_open_files.
+XTRABACKUP_PREPARE_OPEN_FILES = os.environ.get("XTRABACKUP_PREPARE_OPEN_FILES", "").strip()
 
 # KMIP Configurations
 KMIP_CONFIGS = {
@@ -138,6 +170,21 @@ S3_SCOPED_PREFIX = os.environ.get("S3_SCOPED_PREFIX", "")
 # against MinIO either way); passing it explicitly makes the signed request
 # independent of that curl-version behavior.
 S3_EMPTY_PAYLOAD_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+# xbstream FIFO data sink (PXB >= 8.0.33-28), used by take_backup(backup_type="fifo").
+# FIFO_STREAMS named pipes carry the stream between xtrabackup, xbcloud and
+# xbstream; the value must be the same on both sides of each pipe.
+FIFO_STREAMS = int(os.environ.get("FIFO_STREAMS", "30"))
+# --parallel for "xbstream -x" when it extracts a FIFO download.
+FIFO_PARALLEL = int(os.environ.get("FIFO_PARALLEL", "64"))
+# Seconds to wait for the second process of a FIFO pair (xtrabackup after
+# xbcloud put, xbstream after xbcloud get) once the first has exited.
+FIFO_WAIT_TIMEOUT = int(os.environ.get("FIFO_WAIT_TIMEOUT", "600"))
+# Max seconds for one whole FIFO transfer (xtrabackup + xbcloud put, or
+# xbcloud get + xbstream -x), so a process that stalls with the pipes open
+# cannot block the suite. When reached, the test saves stack traces of the
+# processes still running next to their logs, kills both and fails.
+# Default: XTRABACKUP_TIMEOUT; 0 disables it (also off with USE_RR).
+FIFO_TRANSFER_TIMEOUT = int(os.environ.get("FIFO_TRANSFER_TIMEOUT", str(XTRABACKUP_TIMEOUT)))
 INSTALL_TYPE = os.environ.get("INSTALL_TYPE", "tarball")  # tarball or package
 ROCKSDB = os.environ.get("ROCKSDB", "enabled")  # enabled or disabled
 BACKUP_USER = os.environ.get("BACKUP_USER", "root")
@@ -559,6 +606,18 @@ class BackupTestHelper:
         self.backup_params: str = ""
         self.prepare_params: str = ""
         self.restore_params: str = ""
+        # take_backup() replays the binlog written after the backup onto the
+        # restored server and compares every table with the source. Set False
+        # for loads whose binlog does not replay reliably (pstress creates
+        # tables without a primary key at random; their row events can fail
+        # with ERROR 1032): the restore is then checked with CHECK TABLE only.
+        self.replay_binlog: bool = True
+        # Number of named pipes for backup_type="fifo" (see FIFO_STREAMS).
+        self.fifo_streams: int = FIFO_STREAMS
+        # --innodb-open-files for --prepare (see XTRABACKUP_PREPARE_OPEN_FILES); None = default.
+        self.prepare_open_files: int | None = (
+            int(XTRABACKUP_PREPARE_OPEN_FILES) if XTRABACKUP_PREPARE_OPEN_FILES else None
+        )
         self.kmip_helper: KMIPHelper | None = None
 
         # KMS configuration
@@ -597,6 +656,11 @@ class BackupTestHelper:
     @mysqld_options.setter
     def mysqld_options(self, value: str) -> None:
         self.primary.mysqld_options = value
+
+    @property
+    def fifo_dir(self) -> str:
+        """Directory for the named pipes of backup_type="fifo" (inside ``backup_dir``)."""
+        return os.path.join(self.backup_dir, "fifo")
 
     def _xtrabackup_cmd_prefix(self) -> list[str]:
         """Return command prefix for xtrabackup; prepend 'rr' when USE_RR=1."""
@@ -729,7 +793,11 @@ class BackupTestHelper:
         return "0.0.0", 0
 
     def _prepare_args_for_pxb_version(self, prepare_params: str) -> list[str]:
-        """Split ``prepare_params`` and append PXB-version-specific prepare flags (e.g. ``--check-tables`` on PXB >= 8.4.0-6)."""
+        """Split ``prepare_params`` and append the prepare flags every prepare gets.
+
+        ``--check-tables`` on PXB >= 8.4.0-6, and ``--innodb-open-files`` when
+        ``prepare_open_files`` is set (XTRABACKUP_PREPARE_OPEN_FILES).
+        """
         args = prepare_params.split() if prepare_params else []
         if self.xtrabackup_version_normalized is None:
             self.xtrabackup_version, self.xtrabackup_version_normalized = (
@@ -741,6 +809,10 @@ class BackupTestHelper:
             and "--check-tables" not in args
         ):
             args.append("--check-tables")
+        if self.prepare_open_files and not any(
+            a.startswith(("--innodb-open-files", "--innodb_open_files")) for a in args
+        ):
+            args.append(f"--innodb-open-files={self.prepare_open_files}")
         return args
 
     def redo_size_opt(self, size) -> str:
@@ -926,17 +998,24 @@ class BackupTestHelper:
             XTRABACKUP_KEYRING_RETRY if is_xtrabackup and capture_output else 0
         )
 
+        # xtrabackup with a log file: its output goes to the log while it runs
+        # (tail -f shows a slow or stuck prepare), with XTRABACKUP_TIMEOUT.
+        live_log = bool(is_xtrabackup and log_file and capture_output)
+
         attempt = 0
         while True:
             # Run with check=False internally so we can decide on retry;
             # the user's `check` is honored once the loop terminates.
-            result = subprocess.run(
-                cmd,
-                capture_output=capture_output,
-                text=True,
-                check=False,
-            )
-            if log_file and capture_output:
+            if live_log:
+                result = self._run_xtrabackup_live(cmd, log_file)
+            else:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=capture_output,
+                    text=True,
+                    check=False,
+                )
+            if log_file and capture_output and not live_log:
                 with open(log_file, "a", encoding="utf-8") as f:
                     if result.stdout:
                         f.write(result.stdout)
@@ -949,11 +1028,7 @@ class BackupTestHelper:
                 break
 
             combined = (result.stdout or "") + "\n" + (result.stderr or "")
-            cold_start = (
-                "MY-013714" in combined
-                and "Encryption can't find master key" in combined
-            )
-            if not cold_start:
+            if not self._is_keyring_cold_start(combined):
                 break
 
             attempt += 1
@@ -975,6 +1050,99 @@ class BackupTestHelper:
                 result.returncode, cmd, output=result.stdout, stderr=result.stderr
             )
         return result
+
+    @staticmethod
+    def _is_keyring_cold_start(output: str) -> bool:
+        """Whether xtrabackup output shows the transient Fortanix KMIP cold-start failure.
+
+        Only this exact pair of messages is retried (XTRABACKUP_KEYRING_RETRY),
+        so genuine xtrabackup failures are not hidden.
+        """
+        return "MY-013714" in output and "Encryption can't find master key" in output
+
+    @staticmethod
+    def _ptrace_launch(cmd: list[str]) -> list[str]:
+        """``cmd`` started through _PTRACE_ANY_LAUNCHER on Linux, so gdb can attach without sudo."""
+        if sys.platform.startswith("linux"):
+            return [sys.executable, "-c", _PTRACE_ANY_LAUNCHER, *cmd]
+        return cmd
+
+    def _run_xtrabackup_live(self, cmd: list[str], log_file: str) -> subprocess.CompletedProcess:
+        """Run xtrabackup with its output appended to ``log_file`` as it is written.
+
+        Returns a CompletedProcess whose ``stdout`` is what this run wrote to
+        the log (``stderr`` is merged into it), like the captured output of
+        the non-live path. After XTRABACKUP_TIMEOUT seconds, saves stack
+        traces (:meth:`_dump_hang_stacks`), kills xtrabackup and fails the test.
+        """
+        start = os.path.getsize(log_file) if os.path.exists(log_file) else 0
+        launch = self._ptrace_launch(cmd)
+        timeout = None if (USE_RR or XTRABACKUP_TIMEOUT <= 0) else XTRABACKUP_TIMEOUT
+        with open(log_file, "a", encoding="utf-8") as f:
+            proc = subprocess.Popen(launch, stdout=f, stderr=subprocess.STDOUT)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                print(f"ERR: xtrabackup (pid {proc.pid}) still running after {timeout}s, taking stack traces")
+                stack_file = self._dump_hang_stacks(proc.pid, log_file)
+                proc.kill()
+                proc.wait()
+                f.write(f"\n=== Killed by the test: still running after {timeout}s "
+                        f"(XTRABACKUP_TIMEOUT). Stack traces: {stack_file} ===\n")
+                f.flush()
+                pytest.fail(
+                    f"ERR: xtrabackup did not finish within {timeout}s (XTRABACKUP_TIMEOUT) and was killed.\n"
+                    f"  Stack traces: {stack_file}\n  Log: {log_file}"
+                )
+        with open(log_file, "rb") as f:
+            f.seek(start)
+            out = f.read().decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, "")
+
+    def _dump_hang_stacks(self, pid: int, log_file: str) -> str:
+        """Write two gdb stack traces of ``pid``, HANG_STACK_INTERVAL seconds apart, to ``<log_file>_stacks.txt``."""
+        stack_file = f"{log_file}_stacks.txt"
+        gdb = shutil.which("gdb")
+        with open(stack_file, "w", encoding="utf-8") as out:
+            if not gdb:
+                out.write("gdb is not installed: no stack traces\n")
+                return stack_file
+            for n in (1, 2):
+                text, how = self._gdb_backtrace(gdb, pid)
+                out.write(f"=== Stack trace {n} of pid {pid} at {datetime.now()} ({how}) ===\n{text}\n")
+                out.flush()
+                if how == "failed":
+                    break
+                if n == 1:
+                    time.sleep(HANG_STACK_INTERVAL)
+        print(f"..Stack traces saved: {stack_file}")
+        return stack_file
+
+    @staticmethod
+    def _gdb_backtrace(gdb: str, pid: int) -> tuple[str, str]:
+        """``thread apply all bt`` of ``pid``: plain gdb first, then ``sudo -n gdb``.
+
+        ``sudo -n`` never prompts: it works where passwordless sudo exists
+        and fails at once elsewhere. Returns (output, how); how is "failed"
+        with the reasons as output if no attempt produced a stack.
+        """
+        base = [gdb, "-p", str(pid), "-batch", "-ex", "thread apply all bt"]
+        attempts = [([], "gdb")]
+        if shutil.which("sudo"):
+            attempts.append((["sudo", "-n"], "sudo -n gdb"))
+        reasons = []
+        for prefix, how in attempts:
+            try:
+                r = subprocess.run(prefix + base, capture_output=True, text=True, timeout=180, check=False)
+            except subprocess.TimeoutExpired:
+                reasons.append(f"{how}: timed out after 180s")
+                continue
+            text = (r.stdout or "") + (r.stderr or "")
+            # gdb exits 0 even when it cannot attach ("ptrace: Operation not permitted").
+            if re.search(r"^Thread \d+ ", text, re.MULTILINE):
+                return text, how
+            reasons.append(f"{how}: exit code {r.returncode}: {text.strip()[-500:]}")
+        return "\n".join(reasons), "failed"
 
     def start_server(self):
         """Start MySQL primary server (thin delegator to ``self.primary.start``)."""
@@ -1551,6 +1719,261 @@ class BackupTestHelper:
         else:
             print(f"..{label[:1].upper() + label[1:]} was successfully deleted from the cloud.\n  Logs available at: {delete_log}")
 
+    @staticmethod
+    def _fifo_backup_args(backup_type: str) -> list[str]:
+        """Extra xtrabackup --backup options for backup_type="fifo".
+
+        ``--register-redo-log-consumer`` (as the normal backups use): the server
+        then does not reuse a redo log file before xtrabackup has copied it.
+        Without it, a slow stream (e.g. ``--compress=zstd --compress-zstd-level=19``
+        under load) loses the race: "Unable to open './#innodb_redo/#ib_redoN'",
+        "read_logfile() failed". FIFO needs PXB >= 8.0.33, which has the option.
+        """
+        return ["--register-redo-log-consumer"] if backup_type == "fifo" else []
+
+    def _keep_unprepared_backup(self, total_inc: int) -> None:
+        """Copy full and inc1..total_inc to <backup_dir>/unprepared (KEEP_BACKUPS=unprepared)."""
+        keep_dir = os.path.join(self.backup_dir, "unprepared")
+        print(f"=>Keeping a copy of the backups before prepare (KEEP_BACKUPS=unprepared): {keep_dir}")
+        if os.path.exists(keep_dir):
+            shutil.rmtree(keep_dir)
+        for name in ["full"] + [f"inc{i}" for i in range(1, total_inc + 1)]:
+            shutil.copytree(os.path.join(self.backup_dir, name), os.path.join(keep_dir, name), symlinks=True)
+        print(f"..Copied {1 + total_inc} backup(s) to {keep_dir}")
+
+    def _fifo_params(self) -> list[str]:
+        """``--fifo-streams``/``--fifo-dir`` options, the same for xtrabackup, xbcloud and xbstream."""
+        return [f"--fifo-streams={self.fifo_streams}", f"--fifo-dir={self.fifo_dir}"]
+
+    def _reset_fifo_dir(self) -> None:
+        """Empty ``fifo_dir`` so named pipes left by an earlier (failed) step are not reused."""
+        if os.path.exists(self.fifo_dir):
+            shutil.rmtree(self.fifo_dir)
+        os.makedirs(self.fifo_dir)
+
+    def _fifo_transfer_wait(
+        self, label: str, first: tuple[str, subprocess.Popen, str], peer: tuple[str, subprocess.Popen, str]
+    ) -> int | None:
+        """Wait for a FIFO transfer: ``first`` (xbcloud) to exit, then its ``peer``.
+
+        ``first`` and ``peer`` are ``(name, process, log_file)``. The whole
+        transfer must end within FIFO_TRANSFER_TIMEOUT: if either process
+        stalls with the pipes open (and the other then blocks on them), the
+        test takes stack traces of the processes still running, kills and
+        reaps both, and fails (:meth:`_abort_fifo_transfer`). After ``first``
+        has exited, ``peer`` gets at most FIFO_WAIT_TIMEOUT more seconds;
+        returns its exit code, or None if it was still running then (it is
+        killed).
+        """
+        timeout = None if (USE_RR or FIFO_TRANSFER_TIMEOUT <= 0) else FIFO_TRANSFER_TIMEOUT
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+        try:
+            first[1].wait(timeout=remaining())
+        except subprocess.TimeoutExpired:
+            self._abort_fifo_transfer(label, timeout, [first, peer])
+        peer_wait = FIFO_WAIT_TIMEOUT if deadline is None else min(FIFO_WAIT_TIMEOUT, remaining())
+        try:
+            return peer[1].wait(timeout=peer_wait)
+        except subprocess.TimeoutExpired:
+            if deadline is not None and remaining() <= 0:
+                self._abort_fifo_transfer(label, timeout, [first, peer])
+            peer[1].kill()
+            peer[1].wait()
+            return None
+
+    def _abort_fifo_transfer(self, label: str, timeout: int, procs: list[tuple[str, subprocess.Popen, str]]) -> None:
+        """Stack traces of the processes still running, kill and reap all of ``procs``, fail the test."""
+        running = [(name, proc, log) for name, proc, log in procs if proc.poll() is None]
+        print(f"ERR: FIFO transfer of {label} still running after {timeout}s (FIFO_TRANSFER_TIMEOUT): "
+              f"{', '.join(name for name, _, _ in running)}; taking stack traces")
+        stacks = [self._dump_hang_stacks(proc.pid, log) for _, proc, log in running]
+        for _, proc, _ in running:
+            proc.kill()
+        for name, proc, log in procs:
+            proc.wait()
+            if (name, proc, log) in running:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(f"\n=== Killed by the test: FIFO transfer still running after {timeout}s "
+                            f"(FIFO_TRANSFER_TIMEOUT) ===\n")
+        pytest.fail(
+            f"ERR: FIFO transfer of {label} did not finish within {timeout}s (FIFO_TRANSFER_TIMEOUT); "
+            f"killed {', '.join(name for name, _, _ in running)}.\n  Stack traces: "
+            + ", ".join(stacks) + "\n  Logs: " + ", ".join(log for _, _, log in procs)
+        )
+
+    def _wait_for_fifos(self, proc: subprocess.Popen) -> bool | None:
+        """Wait until ``proc`` (xtrabackup --backup) has created its named pipes in ``fifo_dir``.
+
+        xtrabackup creates the pipes only after it has connected to the server
+        and initialized the keyring, which can take minutes with a remote KMIP
+        server (Fortanix). ``xbcloud put`` waits only ``--fifo-timeout`` (60 s
+        by default) for the pipes, so it is started once the first pipe
+        exists; it then waits for the others itself. Returns False if
+        ``proc`` exited first, and None if it created no pipe within
+        FIFO_WAIT_TIMEOUT (then ``proc`` is killed), so a crash is not
+        reported as a timeout.
+        """
+        deadline = time.monotonic() + FIFO_WAIT_TIMEOUT
+        while time.monotonic() < deadline:
+            try:
+                if any(stat.S_ISFIFO(entry.stat().st_mode) for entry in os.scandir(self.fifo_dir)):
+                    return True
+            except OSError:
+                pass
+            if proc.poll() is not None:
+                return False
+            time.sleep(0.2)
+        proc.kill()
+        proc.wait()
+        return None
+
+    @staticmethod
+    def _log_contains(log_file: str, text: str, start: int = 0) -> bool:
+        """Whether ``text`` is in ``log_file`` from byte offset ``start`` on (e.g. only the last attempt)."""
+        try:
+            with open(log_file, "rb") as f:
+                f.seek(start)
+                return text in f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return False
+
+    def _fifo_upload(
+        self, xb_cmd: list[str], cloud_params: str, name: str, label: str, backup_log: str, upload_log: str
+    ) -> None:
+        """Back up through the xbstream FIFO data sink and upload it with ``xbcloud put`` as ``name``.
+
+        FIFO counterpart of :meth:`_cloud_upload`: instead of a pipe, xtrabackup
+        writes the stream to ``fifo_streams`` named pipes in ``fifo_dir`` and
+        ``xbcloud put`` reads them in parallel. xtrabackup is started first, in
+        the background, and ``xbcloud put`` once xtrabackup has created the
+        pipes (see :meth:`_wait_for_fifos`). Both exit codes are checked, and
+        an "Upload failed" message in the xbcloud log also fails. Like
+        run_command(), a backup that fails on the transient Fortanix KMIP
+        cold start is retried (XTRABACKUP_KEYRING_RETRY times, after deleting
+        any partial upload); the logs keep every attempt.
+        """
+        xbcloud = os.path.join(self.xtrabackup_dir, "xbcloud")
+        backup_cmd = xb_cmd + self._fifo_params()
+        put_cmd = [xbcloud, "put"] + cloud_params.split() + self._fifo_params() + [name]
+        attempt = 0
+        while True:
+            self._reset_fifo_dir()
+            # The first attempt starts both logs; retries append to them.
+            mode = "w" if attempt == 0 else "a"
+            # Where this attempt's output starts in each log: earlier attempts
+            # stay in the logs for diagnosis, but only this one is checked.
+            start = os.path.getsize(backup_log) if attempt and os.path.exists(backup_log) else 0
+            upload_start = os.path.getsize(upload_log) if attempt and os.path.exists(upload_log) else 0
+            with open(backup_log, mode) as blog, open(upload_log, mode) as ulog:
+                blog.write(f"Command: {' '.join(backup_cmd)}\nTime: {datetime.now()}\n")
+                ulog.write(f"Command: {' '.join(put_cmd)}\nTime: {datetime.now()}\n")
+                blog.flush()
+                ulog.flush()
+                xb = subprocess.Popen(self._ptrace_launch(backup_cmd), stdout=blog, stderr=subprocess.STDOUT)
+                put = None
+                fifos = self._wait_for_fifos(xb)
+                if fifos:
+                    put = subprocess.Popen(self._ptrace_launch(put_cmd), stdout=ulog, stderr=subprocess.STDOUT)
+                    xb_rc = self._fifo_transfer_wait(
+                        label, ("xbcloud put", put, upload_log), ("xtrabackup", xb, backup_log),
+                    )
+                else:
+                    ulog.write("Not started: xtrabackup created no named pipe (see the backup log)\n")
+                    xb_rc = xb.returncode
+            # Same retry as run_command(): xtrabackup failed on the transient
+            # Fortanix KMIP cold start (MY-013714 + "Encryption can't find master key").
+            if xb_rc in (0, None) or attempt >= XTRABACKUP_KEYRING_RETRY:
+                break
+            with open(backup_log, "rb") as f:
+                f.seek(start)
+                if not self._is_keyring_cold_start(f.read().decode("utf-8", errors="replace")):
+                    break
+            attempt += 1
+            notice = (f"=== FIFO backup retry {attempt}/{XTRABACKUP_KEYRING_RETRY} (Fortanix KMIP cold-start "
+                      f"detected; sleeping {XTRABACKUP_KEYRING_RETRY_DELAY}s before retry) ===")
+            print(notice)
+            with open(backup_log, "a") as blog, open(upload_log, "a") as ulog:
+                blog.write(f"\n{notice}\n")
+                ulog.write(f"\n{notice}\n")
+                if put is not None:
+                    # Drop what the failed attempt uploaded: xbcloud put does not
+                    # overwrite an existing backup of the same name.
+                    ulog.write(f"Deleting the partial upload of {name} before the retry\n")
+                    ulog.flush()
+                    subprocess.run([xbcloud, "delete"] + cloud_params.split() + [name],
+                                   stdout=ulog, stderr=subprocess.STDOUT, check=False)
+            time.sleep(XTRABACKUP_KEYRING_RETRY_DELAY)
+        failed = []
+        if put is None:
+            if fifos is None:
+                how = f"killed after {FIFO_WAIT_TIMEOUT}s"
+            elif xb_rc is not None and xb_rc < 0:
+                try:
+                    how = f"killed by {signal.Signals(-xb_rc).name}, exit code {xb_rc}"
+                except ValueError:
+                    how = f"killed by signal {-xb_rc}, exit code {xb_rc}"
+            else:
+                how = f"exit code {xb_rc}"
+            failed.append(f"xtrabackup created no named pipe in {self.fifo_dir} ({how}), "
+                          f"xbcloud put was not started, log: {backup_log}")
+        elif xb_rc is None:
+            failed.append(f"xtrabackup still running {FIFO_WAIT_TIMEOUT}s after xbcloud put exited (killed), log: {backup_log}")
+        elif xb_rc != 0:
+            failed.append(f"xtrabackup exit code {xb_rc}, log: {backup_log}")
+        if put is not None and put.returncode != 0:
+            failed.append(f"xbcloud put exit code {put.returncode}, log: {upload_log}")
+        elif put is not None and self._log_contains(upload_log, "Upload failed", start=upload_start):
+            failed.append(f"xbcloud put reported 'Upload failed', log: {upload_log}")
+        if failed:
+            pytest.fail(f"ERR: FIFO backup and upload of {label} failed:\n  " + "\n  ".join(failed))
+        print(f"..{label[:1].upper() + label[1:]} was successfully created and uploaded through "
+              f"{self.fifo_streams} FIFO streams as {name}.\n"
+              f"  Logs available at: {backup_log} and {upload_log}")
+
+    def _fifo_download(
+        self, cloud_params: str, name: str, target_dir: str, label: str, download_log: str, stream_log: str
+    ) -> None:
+        """Download ``name`` with ``xbcloud get`` through FIFO streams and extract it into ``target_dir``.
+
+        FIFO counterpart of :meth:`_cloud_download`. As in the bash script,
+        ``xbstream -x`` is started first, in the background, reading the
+        named pipes that ``xbcloud get`` writes.
+        """
+        print(f"=>Downloading {label} through {self.fifo_streams} FIFO streams")
+        self._reset_fifo_dir()
+        os.makedirs(target_dir, exist_ok=True)
+        xbcloud = os.path.join(self.xtrabackup_dir, "xbcloud")
+        xbstream = os.path.join(self.xtrabackup_dir, "xbstream")
+        xbs_cmd = [xbstream, "-xv", "-C", target_dir] + self._fifo_params() + [f"--parallel={FIFO_PARALLEL}"]
+        get_cmd = [xbcloud, "get"] + cloud_params.split() + self._fifo_params() + [name]
+        with open(download_log, "w") as dlog, open(stream_log, "w") as slog:
+            dlog.write(f"Command: {' '.join(get_cmd)}\nTime: {datetime.now()}\n")
+            slog.write(f"Command: {' '.join(xbs_cmd)}\nTime: {datetime.now()}\n")
+            dlog.flush()
+            slog.flush()
+            xbs = subprocess.Popen(self._ptrace_launch(xbs_cmd), stdout=slog, stderr=subprocess.STDOUT)
+            get = subprocess.Popen(self._ptrace_launch(get_cmd), stdout=dlog, stderr=subprocess.STDOUT)
+            xbs_rc = self._fifo_transfer_wait(
+                label, ("xbcloud get", get, download_log), ("xbstream", xbs, stream_log),
+            )
+        failed = []
+        if get.returncode != 0:
+            failed.append(f"xbcloud get exit code {get.returncode}, log: {download_log}")
+        elif self._log_contains(download_log, "Download failed"):
+            failed.append(f"xbcloud get reported 'Download failed', log: {download_log}")
+        if xbs_rc is None:
+            failed.append(f"xbstream still running {FIFO_WAIT_TIMEOUT}s after xbcloud get exited (killed), log: {stream_log}")
+        elif xbs_rc != 0:
+            failed.append(f"xbstream exit code {xbs_rc}, log: {stream_log}")
+        if failed:
+            pytest.fail(f"ERR: FIFO download of {label} failed:\n  " + "\n  ".join(failed))
+        print(f"..{label[:1].upper() + label[1:]} was successfully downloaded at: {target_dir}\n"
+              f"  Logs available at: {download_log} and {stream_log}")
+
     def take_backup(
         self,
         backup_type: str = "",
@@ -1560,12 +1983,16 @@ class BackupTestHelper:
         cloud_name: str | None = None,
         upload_only: bool = False,
         log_file: str | None = None,
+        full_only: bool = False,
     ):
         """Take incremental backup with full/inc/prepare/restore cycle.
 
         Args:
-            backup_type: "" (normal), "stream", "tar", or "cloud".
-            cloud_params: xbcloud options (used when backup_type="cloud").
+            backup_type: "" (normal), "stream", "tar", "cloud" or "fifo".
+                "fifo" is "cloud" through the xbstream FIFO data sink:
+                xtrabackup/xbcloud/xbstream exchange the stream through
+                ``fifo_streams`` named pipes in ``fifo_dir`` instead of a pipe.
+            cloud_params: xbcloud options (used when backup_type is "cloud" or "fifo").
             single_incremental: when True, take exactly one incremental then stop.
             databases: list of databases to verify (default ["test"]).
             cloud_name: remote name for the full cloud backup. Default
@@ -1578,9 +2005,13 @@ class BackupTestHelper:
                 cannot use.
             log_file: log for the full backup. Default is a timestamped file
                 under ``logdir``. Later steps in this method keep their own logs.
+            full_only: take, prepare and restore the full backup only, with no
+                incremental backups.
         """
-        if upload_only and backup_type != "cloud":
-            pytest.fail("upload_only requires backup_type='cloud'")
+        if upload_only and backup_type not in ("cloud", "fifo"):
+            pytest.fail("upload_only requires backup_type='cloud' or 'fifo'")
+        if full_only and single_incremental:
+            pytest.fail("full_only and single_incremental cannot be used together")
         if upload_only and not cloud_name:
             pytest.fail("upload_only requires cloud_name")
         if databases is None:
@@ -1591,27 +2022,30 @@ class BackupTestHelper:
         os.makedirs(self.backup_dir)
 
         log_date = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # "fifo" uploads/downloads like "cloud", through named pipes.
+        upload = self._fifo_upload if backup_type == "fifo" else self._cloud_upload
+        download = self._fifo_download if backup_type == "fifo" else self._cloud_download
 
         # --- Full backup ---
-        print("=>Taking full backup and uploading it" if backup_type == "cloud" else "=>Taking full backup")
+        print("=>Taking full backup and uploading it" if backup_type in ("cloud", "fifo") else "=>Taking full backup")
         full_target = os.path.join(self.backup_dir, "full")
-        if backup_type in ("stream", "cloud"):
+        if backup_type in ("stream", "cloud", "fifo"):
             os.makedirs(full_target, exist_ok=True)
             xb_cmd = self._xtrabackup_cmd_prefix() + [
                 "--no-defaults", f"--user={self.backup_user}", "--password=",
                 "--backup", f"--target-dir={full_target}_tmp",
                 f"-S{self.socket_path}", f"--datadir={self.datadir}",
                 "--stream=xbstream",
-            ] + self.backup_params.split()
+            ] + self.backup_params.split() + self._fifo_backup_args(backup_type)
 
             full_log = log_file or os.path.join(self.logdir, f"full_backup_{log_date}_log")
-            if backup_type == "cloud":
+            if backup_type in ("cloud", "fifo"):
                 full_cloud_name = cloud_name or f"full_{log_date}"
-                self._cloud_upload(xb_cmd, cloud_params, full_cloud_name, "full backup", full_log,
+                upload(xb_cmd, cloud_params, full_cloud_name, "full backup", full_log,
                                    self._cloud_log("upload", full_log))
                 if upload_only:
                     return
-                self._cloud_download(cloud_params, full_cloud_name, full_target, "full backup",
+                download(cloud_params, full_cloud_name, full_target, "full backup",
                                      self._cloud_log("download", full_log),
                                      self._cloud_log("download_stream", full_log))
                 self._decrypt_decompress(full_target, self.backup_params)
@@ -1658,8 +2092,10 @@ class BackupTestHelper:
 
         # --- Incremental backups ---
         inc_num = 1
-        if single_incremental:
-            if backup_type in ("stream", "cloud"):
+        if full_only:
+            print("..Full backup only: no incremental backups")
+        elif single_incremental:
+            if backup_type in ("stream", "cloud", "fifo"):
                 inc_target = os.path.join(self.backup_dir, "inc1")
                 os.makedirs(inc_target, exist_ok=True)
                 base_dir = full_target
@@ -1669,15 +2105,15 @@ class BackupTestHelper:
                     f"{self.xb_opt('incremental-basedir')}={base_dir}",
                     f"-S{self.socket_path}", f"--datadir={self.datadir}",
                     "--stream=xbstream",
-                ] + self.backup_params.split()
+                ] + self.backup_params.split() + self._fifo_backup_args(backup_type)
 
                 log_file = os.path.join(self.logdir, f"inc1_backup_{log_date}_log")
-                if backup_type == "cloud":
+                if backup_type in ("cloud", "fifo"):
                     inc_cloud_name = f"inc1_{log_date}"
                     print("=>Taking incremental backup: 1 and uploading it")
-                    self._cloud_upload(xb_cmd, cloud_params, inc_cloud_name, "incremental backup 1", log_file,
+                    upload(xb_cmd, cloud_params, inc_cloud_name, "incremental backup 1", log_file,
                                        self._cloud_log("upload", log_file))
-                    self._cloud_download(cloud_params, inc_cloud_name, inc_target, "incremental backup 1",
+                    download(cloud_params, inc_cloud_name, inc_target, "incremental backup 1",
                                          self._cloud_log("download", log_file),
                                          self._cloud_log("download_stream", log_file))
                     self._decrypt_decompress(inc_target, self.backup_params)
@@ -1728,12 +2164,19 @@ class BackupTestHelper:
                 self.process_backup("", self.backup_params, inc_target)
             inc_num = 2  # We took exactly one incremental (inc1)
         else:
-            while self.is_load_running():
+            # At least one incremental, then more while the load runs. When the
+            # full backup outlasts the load (slow FIFO upload/download, a KMIP
+            # cold start), "while load running" alone would take none, and the
+            # test would pass having prepared and restored the full backup only.
+            while inc_num == 1 or self.is_load_running():
+                if inc_num == 1 and not self.is_load_running():
+                    print(f"..The {self.load_tool} load finished before the first incremental backup; "
+                          "taking one incremental backup anyway")
                 print(f"=>Taking incremental backup: {inc_num}")
                 base_dir = full_target if inc_num == 1 else os.path.join(self.backup_dir, f"inc{inc_num - 1}")
                 inc_target = os.path.join(self.backup_dir, f"inc{inc_num}")
 
-                if backup_type in ("stream", "cloud"):
+                if backup_type in ("stream", "cloud", "fifo"):
                     os.makedirs(inc_target, exist_ok=True)
                     xb_cmd = self._xtrabackup_cmd_prefix() + [
                         "--no-defaults", f"--user={self.backup_user}", "--password=",
@@ -1741,15 +2184,15 @@ class BackupTestHelper:
                         f"{self.xb_opt('incremental-basedir')}={base_dir}",
                         f"-S{self.socket_path}", f"--datadir={self.datadir}",
                         "--stream=xbstream",
-                    ] + self.backup_params.split()
+                    ] + self.backup_params.split() + self._fifo_backup_args(backup_type)
 
                     log_file = os.path.join(self.logdir, f"inc{inc_num}_backup_{log_date}_log")
-                    if backup_type == "cloud":
+                    if backup_type in ("cloud", "fifo"):
                         inc_cloud_name = f"inc{inc_num}_{log_date}"
                         label = f"incremental backup {inc_num}"
-                        self._cloud_upload(xb_cmd, cloud_params, inc_cloud_name, label, log_file,
+                        upload(xb_cmd, cloud_params, inc_cloud_name, label, log_file,
                                            self._cloud_log("upload", log_file))
-                        self._cloud_download(cloud_params, inc_cloud_name, inc_target, label,
+                        download(cloud_params, inc_cloud_name, inc_target, label,
                                              self._cloud_log("download", log_file),
                                              self._cloud_log("download_stream", log_file))
                         self._decrypt_decompress(inc_target, self.backup_params)
@@ -1800,9 +2243,16 @@ class BackupTestHelper:
 
 
         # --- Prepare backups ---
+        total_inc = inc_num - 1
+        if KEEP_UNPREPARED_BACKUP:
+            self._keep_unprepared_backup(total_inc)
         print("=>Preparing full backup")
+        # Only the last prepare of a chain may skip --apply-log-only; with no
+        # incremental backups (full_only, or the load ended before the first
+        # one) that is the full backup itself.
+        apply_log_only = [self.xb_opt("apply-log-only")] if total_inc > 0 else []
         cmd = self._xtrabackup_cmd_prefix() + [
-            "--no-defaults", "--prepare", self.xb_opt("apply-log-only"),
+            "--no-defaults", "--prepare", *apply_log_only,
             f"--target_dir={full_target}",
         ] + self._prepare_args_for_pxb_version(self.prepare_params)
 
@@ -1813,7 +2263,6 @@ class BackupTestHelper:
         else:
             print(f"..Prepare of full backup was successful.\n  Logs available at: {log_file}")
 
-        total_inc = inc_num - 1
         for i in range(1, total_inc + 1):
             print(f"=>Preparing incremental backup: {i}")
             if i == total_inc:
@@ -1899,7 +2348,11 @@ class BackupTestHelper:
         # The "before" snapshot was taken from the live server after the
         # backup, so the restored data only matches it once the binlog
         # events from the backup position onward have been replayed.
-        binlog_applied = self._apply_binlog_since_backup(full_target, data_orig)
+        if self.replay_binlog:
+            binlog_applied = self._apply_binlog_since_backup(full_target, data_orig)
+        else:
+            print("Binlog replay disabled for this test (replay_binlog=False)")
+            binlog_applied = False
 
         # --- Verify ---
         if not binlog_applied:
@@ -2038,12 +2491,84 @@ class BackupTestHelper:
             cmd.append("--skip-comments")
         return cmd
 
+    def _replay_binlog(self, binlog_path: str, start_pos: str, log_name: str = "binlog_replay") -> None:
+        """Replay ``binlog_path`` from ``start_pos`` on the primary; fail the test on any error.
+
+        ``mysqlbinlog`` writes the SQL to ``<logdir>/<log_name>.sql`` first, then
+        the ``mysql`` client (see :meth:`_binlog_replay_mysql_cmd`) runs it, with
+        its output in ``<logdir>/<log_name>_log``. On failure the message shows
+        mysql's ERROR line(s); "at line N" refers to the .sql file, which is
+        kept. It is removed after a successful replay.
+        """
+        sql_file = os.path.join(self.logdir, f"{log_name}.sql")
+        log_file = os.path.join(self.logdir, f"{log_name}_log")
+        dump_cmd = [os.path.join(self.mysqldir, "bin/mysqlbinlog"), binlog_path, f"--start-position={start_pos}"]
+        replay_cmd = self._binlog_replay_mysql_cmd()
+        with open(sql_file, "wb") as sql, open(log_file, "w") as log:
+            log.write(f"Command: {' '.join(dump_cmd)} > {sql_file}\nTime: {datetime.now()}\n")
+            log.flush()
+            dump = subprocess.run(dump_cmd, stdout=sql, stderr=log, check=False)
+        if dump.returncode != 0:
+            pytest.fail(
+                f"ERR: mysqlbinlog could not read {binlog_path} (exit code {dump.returncode}). Log: {log_file}"
+            )
+        with open(sql_file, "rb") as sql, open(log_file, "a") as log:
+            log.write(f"Command: {' '.join(replay_cmd)} < {sql_file}\nTime: {datetime.now()}\n")
+            log.flush()
+            replay = subprocess.run(replay_cmd, stdin=sql, stdout=log, stderr=subprocess.PIPE, text=True, check=False)
+            log.write(replay.stderr)
+        if replay.returncode != 0:
+            lines = replay.stderr.strip().splitlines()
+            errors = [line for line in lines if line.startswith("ERROR")] or lines[-5:]
+            details = [*errors, f"Replayed SQL: {sql_file}", f"Log: {log_file}"]
+            details += self._binlog_replay_failure_details(dump_cmd, sql_file, errors, log_name)
+            pytest.fail(
+                f"ERR: The binlog could not be applied to the restored data (mysql exit code {replay.returncode}):\n  "
+                + "\n  ".join(details)
+            )
+        os.remove(sql_file)
+
+    def _binlog_replay_failure_details(
+        self, dump_cmd: list[str], sql_file: str, errors: list[str], log_name: str
+    ) -> list[str]:
+        """Lines for the failure message that point at the transaction replay stopped in.
+
+        Finds the GTID of the transaction around mysql's "at line N" in
+        ``sql_file`` and writes ``<log_name>_decoded.sql``: the same binlog
+        range with the row events decoded (``mysqlbinlog -vv
+        --base64-output=decode-rows``), where that GTID shows the rows the
+        transaction changed (e.g. the row ERROR 1032 could not find).
+        """
+        details = []
+        match = re.search(r" at line (\d+)", errors[0]) if errors else None
+        if match:
+            fail_line = int(match.group(1))
+            gtid = ""
+            with open(sql_file, encoding="utf-8", errors="replace") as f:
+                for num, line in enumerate(f, 1):
+                    if num > fail_line:
+                        break
+                    if "GTID_NEXT=" in line:
+                        gtid_match = re.search(r"GTID_NEXT=\s*'([^']+)'", line)
+                        gtid = gtid_match.group(1) if gtid_match else gtid
+            if gtid:
+                details.append(f"Failing transaction: GTID {gtid}")
+        decoded = os.path.join(self.logdir, f"{log_name}_decoded.sql")
+        with open(decoded, "w") as out:
+            result = subprocess.run(
+                [dump_cmd[0], "-vv", "--base64-output=decode-rows", *dump_cmd[1:]],
+                stdout=out, stderr=subprocess.STDOUT, check=False,
+            )
+        if result.returncode == 0:
+            details.append(f"Decoded row events: {decoded}")
+        return details
+
     def _apply_binlog_since_backup(self, full_target: str, data_orig: str) -> bool:
         """Replay binlog events written after the backup onto the restored server.
 
         Reads the binlog file/position from ``xtrabackup_binlog_info`` in the
-        backup and pipes ``mysqlbinlog --start-position`` from the original
-        (moved-aside) datadir into the restored server.
+        backup and replays ``mysqlbinlog --start-position`` output from the
+        original (moved-aside) datadir on the restored server (:meth:`_replay_binlog`).
 
         Returns True if the binlog was replayed, so before/after data can be
         compared; False only when replay is intentionally not possible
@@ -2089,24 +2614,7 @@ class BackupTestHelper:
             return False
 
         print(f"Applying binlog to restored data starting from {xb_binlog_file}, {xb_binlog_pos}")
-        mysqlbinlog = subprocess.Popen(
-            [os.path.join(self.mysqldir, "bin/mysqlbinlog"), binlog_path, f"--start-position={xb_binlog_pos}"],
-            stdout=subprocess.PIPE,
-        )
-        mysql = subprocess.Popen(
-            self._binlog_replay_mysql_cmd(),
-            stdin=mysqlbinlog.stdout,
-        )
-        mysqlbinlog.stdout.close()
-        mysql.communicate()
-        mysqlbinlog.wait()
-        # Check both ends of the pipe: if mysqlbinlog fails without producing
-        # SQL, mysql still exits 0 on the empty input.
-        if mysqlbinlog.returncode != 0 or mysql.returncode != 0:
-            pytest.fail(
-                "ERR: The binlog could not be applied to the restored data "
-                f"(mysqlbinlog exit code {mysqlbinlog.returncode}, mysql exit code {mysql.returncode})"
-            )
+        self._replay_binlog(binlog_path, xb_binlog_pos)
 
         time.sleep(5)
         return True
@@ -3203,28 +3711,7 @@ class BackupTestHelper:
                 )
             elif os.path.exists(binlog_path):
                 print(f"Applying binlog to restored data starting from {xb_binlog_file}, {xb_binlog_pos}")
-                mysqlbinlog = subprocess.Popen(
-                    [
-                        os.path.join(self.mysqldir, "bin/mysqlbinlog"),
-                        binlog_path,
-                        f"--start-position={xb_binlog_pos}",
-                    ],
-                    stdout=subprocess.PIPE,
-                )
-                mysql = subprocess.Popen(
-                    self._binlog_replay_mysql_cmd(),
-                    stdin=mysqlbinlog.stdout,
-                )
-                mysqlbinlog.stdout.close()
-                mysql.communicate()
-                mysqlbinlog.wait()
-                # Check both ends of the pipe: if mysqlbinlog fails without
-                # producing SQL, mysql still exits 0 on the empty input.
-                if mysqlbinlog.returncode != 0 or mysql.returncode != 0:
-                    pytest.fail(
-                        "ERR: The binlog could not be applied to the restored data "
-                        f"(mysqlbinlog exit code {mysqlbinlog.returncode}, mysql exit code {mysql.returncode})"
-                    )
+                self._replay_binlog(binlog_path, xb_binlog_pos)
             if not binlog_encrypted:
                 time.sleep(5)
                 print("Collecting table count after restore")
@@ -3332,10 +3819,16 @@ class BackupTestHelper:
         self.take_backup()
         self.check_tables()
 
-    def run_keyring_component_backup(self, page_tracking: bool = False) -> None:
+    def run_keyring_component_backup(
+        self, page_tracking: bool = False, backup_type: str = "", cloud_params: str = "",
+        load_options: str | None = None,
+    ) -> None:
         """
         Run backup with keyring_file component (encryption).
         page_tracking: if True, add --page-tracking to backup params.
+        backup_type, cloud_params: passed to take_backup() (e.g. "fifo" with the
+        xbcloud options of the FIFO tests); default is a normal backup.
+        load_options: pstress options to use instead of this method's own.
         """
         if not self.server_version or not self.server_version_normalized:
             self.server_version, self.server_version_normalized = self.get_mysql_version()
@@ -3375,14 +3868,20 @@ class BackupTestHelper:
                 ],
                 check=True,
             )
-        self.run_load(tool_options)
-        self.take_backup()
+        self.run_load(load_options if load_options is not None else tool_options)
+        self.take_backup(backup_type=backup_type, cloud_params=cloud_params)
         self.check_tables()
 
-    def run_kmip_component_backup(self, vault_type: str) -> None:
+    def run_kmip_component_backup(
+        self, vault_type: str, backup_type: str = "", cloud_params: str = "",
+        load_options: str | None = None,
+    ) -> None:
         """
         Run backup with keyring_kmip component for the given vault type.
         Starts the KMIP server for vault_type, creates manifest and config, then runs backup flow.
+        backup_type, cloud_params: passed to take_backup() (e.g. "fifo" with the
+        xbcloud options of the FIFO tests); default is a normal backup.
+        load_options: pstress options to use instead of this method's own.
         """
         if not self.server_version or not self.server_version_normalized:
             self.server_version, self.server_version_normalized = self.get_mysql_version()
@@ -3425,8 +3924,8 @@ class BackupTestHelper:
         tool_options = f"--tables {self.num_tables} --records {self.table_size} --threads {self.threads} --seconds {self.seconds} --undo-tbs-sql 0"
 
         self.initialize_db()
-        self.run_load(tool_options)
-        self.take_backup()
+        self.run_load(load_options if load_options is not None else tool_options)
+        self.take_backup(backup_type=backup_type, cloud_params=cloud_params)
         self.check_tables()
 
     def run_kms_component_backup(self, page_tracking: bool = False) -> None:
@@ -3890,7 +4389,7 @@ class BackupTestHelper:
         # CI agents mid-suite (ENOSPC). Logs are in logdir and are kept.
         if os.path.isdir(self.backup_dir):
             if KEEP_BACKUPS:
-                print(f"=>Keeping backup directory (KEEP_BACKUPS=1): {self.backup_dir}")
+                print(f"=>Keeping backup directory (KEEP_BACKUPS={KEEP_BACKUPS_MODE}): {self.backup_dir}")
             else:
                 print(f"=>Removing backup directory: {self.backup_dir}")
                 shutil.rmtree(self.backup_dir, ignore_errors=True)

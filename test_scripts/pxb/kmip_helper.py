@@ -16,7 +16,6 @@ import subprocess
 import time
 import socket
 import shutil
-import uuid
 from typing import Dict, List, Optional
 
 
@@ -448,7 +447,11 @@ class KMIPHelper:
              setup_app()'s delete-then-create path keeps the account at ~1 app per distro/arch
              instead of accumulating one new app per build (which can trip Fortanix subscription
              quotas, e.g. HTTP 402 from POST /sys/v1/apps).
-          3. Local fallback: hostname + user + short uuid.
+          3. Local fallback: hostname + user. Stable across runs for the same reason: each
+             run's setup replaces the previous run's app, so runs that skip cleanup
+             (DISABLE_CLEANUP=1) or are killed leave at most one app behind. Two Fortanix
+             runs at the same time on one host by one user would share the app (the second
+             setup deletes the first run's app); give each its own FORTANIX_APP_NAME.
         """
         explicit = os.environ.get("FORTANIX_APP_NAME", "").strip()
         if explicit:
@@ -469,7 +472,7 @@ class KMIPHelper:
         else:
             host = (platform.node().split(".")[0] or "host")
             user = os.environ.get("USER") or os.environ.get("USERNAME") or "user"
-            candidate = f"TestingMySQL-{host}-{user}-{uuid.uuid4().hex[:8]}"
+            candidate = f"TestingMySQL-{host}-{user}"
 
         return self._sanitize_app_name(candidate)
 

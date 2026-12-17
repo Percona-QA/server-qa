@@ -2,7 +2,7 @@
 
 # Internal Script variables
 XTRABACKUP_DIR=$HOME/pxb-8.3/bld_8.3/install/
-source "$(dirname "${BASH_SOURCE[0]}")/pxb_helper.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../pxb_helper.sh"
 init_pxb_version "$XTRABACKUP_DIR/bin/xtrabackup"
 PREPARE_CHECK_TABLES=$(prepare_args_for_pxb_version "")
 PS_DIR=$HOME/mysql-8.3/bld_8.3/install

@@ -196,9 +196,9 @@ PSTRESS_ENCRYPTED_OPTIONS = "--tables 500 --records 1000 --seconds 120 --threads
 ENCRYPTED_BACKUP_DELAY = 60
 # --innodb-open-files for --prepare with PXB 9.7, unless XTRABACKUP_PREPARE_OPEN_FILES
 # is set: more than the 500 sysbench tables plus the system tablespaces.
-# TODO(PXB bug, not yet filed): remove once PXB 9.7 is fixed. With the default
-# 300, prepare of an incremental backup with more tablespaces (504 here)
-# deadlocks in redo apply: Fil_shard::open_file() waits in
+# TODO(PXB-4003): remove once PXB 9.7 is fixed (https://perconadev.atlassian.net/browse/PXB-4003).
+# With the default 300, prepare of an incremental backup with more tablespaces
+# (504 here) deadlocks in redo apply: Fil_shard::open_file() waits in
 # wait_while_ios_in_progress() for page reads whose completion
 # (recv_recover_page) waits for the recovery mutex open_file()'s caller holds
 # ("Trying to open a file for N seconds. Configuration only allows for 300
@@ -260,12 +260,12 @@ def test_helper(request, cloud_params):
         )
         helper.server_version, helper.server_version_normalized = helper.get_mysql_version()
         helper.xtrabackup_version, helper.xtrabackup_version_normalized = helper.get_xtrabackup_version()
-        # TODO(PXB bug, not yet filed): workaround for the PXB 9.7 prepare deadlock, see PXB97_PREPARE_OPEN_FILES.
+        # TODO(PXB-4003): workaround for the PXB 9.7 prepare deadlock, see PXB97_PREPARE_OPEN_FILES.
         if (helper.prepare_open_files is None
                 and helper.xtrabackup_version_normalized >= helper.normalize_xtrabackup_version("9.7.0")):
             helper.prepare_open_files = PXB97_PREPARE_OPEN_FILES
             print(f"PXB {helper.xtrabackup_version}: --prepare with --innodb-open-files={PXB97_PREPARE_OPEN_FILES} "
-                  "(workaround for the PXB 9.7 prepare deadlock above 300 tablespaces; "
+                  "(workaround for PXB-4003, the PXB 9.7 prepare deadlock above 300 tablespaces; "
                   "XTRABACKUP_PREPARE_OPEN_FILES overrides it)")
         # Verify every restore with per-table CHECK TABLE, COUNT(*) and
         # CHECKSUM TABLE (no pt-table-checksum needed).

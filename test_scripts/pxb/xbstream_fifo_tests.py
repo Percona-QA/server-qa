@@ -536,7 +536,7 @@ def test_fifo_encrypted_backup(test_helper, cloud_params):
     print(f"=>Letting pstress run {ENCRYPTED_BACKUP_DELAY}s before the backup")
     time.sleep(ENCRYPTED_BACKUP_DELAY)
     test_helper.take_backup(backup_type="fifo", cloud_params=cloud_params, full_only=True)
-    _check_restored_pstress_data(test_helper)
+    _check_restored_pstress_data(test_helper, encrypted=True)
 
 
 if __name__ == "__main__":

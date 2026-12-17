@@ -1805,7 +1805,7 @@ class BackupTestHelper:
             + ", ".join(stacks) + "\n  Logs: " + ", ".join(log for _, _, log in procs)
         )
 
-    def _wait_for_fifos(self, proc: subprocess.Popen) -> bool:
+    def _wait_for_fifos(self, proc: subprocess.Popen) -> bool | None:
         """Wait until ``proc`` (xtrabackup --backup) has created its named pipes in ``fifo_dir``.
 
         xtrabackup creates the pipes only after it has connected to the server
@@ -1813,8 +1813,9 @@ class BackupTestHelper:
         server (Fortanix). ``xbcloud put`` waits only ``--fifo-timeout`` (60 s
         by default) for the pipes, so it is started once the first pipe
         exists; it then waits for the others itself. Returns False if
-        ``proc`` exited first, or did not create a pipe within
-        FIFO_WAIT_TIMEOUT (then ``proc`` is killed).
+        ``proc`` exited first, and None if it created no pipe within
+        FIFO_WAIT_TIMEOUT (then ``proc`` is killed), so a crash is not
+        reported as a timeout.
         """
         deadline = time.monotonic() + FIFO_WAIT_TIMEOUT
         while time.monotonic() < deadline:
@@ -1828,7 +1829,7 @@ class BackupTestHelper:
             time.sleep(0.2)
         proc.kill()
         proc.wait()
-        return False
+        return None
 
     @staticmethod
     def _log_contains(log_file: str, text: str, start: int = 0) -> bool:
@@ -1874,7 +1875,8 @@ class BackupTestHelper:
                 ulog.flush()
                 xb = subprocess.Popen(self._ptrace_launch(backup_cmd), stdout=blog, stderr=subprocess.STDOUT)
                 put = None
-                if self._wait_for_fifos(xb):
+                fifos = self._wait_for_fifos(xb)
+                if fifos:
                     put = subprocess.Popen(self._ptrace_launch(put_cmd), stdout=ulog, stderr=subprocess.STDOUT)
                     xb_rc = self._fifo_transfer_wait(
                         label, ("xbcloud put", put, upload_log), ("xtrabackup", xb, backup_log),
@@ -1907,7 +1909,15 @@ class BackupTestHelper:
             time.sleep(XTRABACKUP_KEYRING_RETRY_DELAY)
         failed = []
         if put is None:
-            how = f"exit code {xb_rc}" if xb_rc is not None and xb_rc >= 0 else f"killed after {FIFO_WAIT_TIMEOUT}s"
+            if fifos is None:
+                how = f"killed after {FIFO_WAIT_TIMEOUT}s"
+            elif xb_rc is not None and xb_rc < 0:
+                try:
+                    how = f"killed by {signal.Signals(-xb_rc).name}, exit code {xb_rc}"
+                except ValueError:
+                    how = f"killed by signal {-xb_rc}, exit code {xb_rc}"
+            else:
+                how = f"exit code {xb_rc}"
             failed.append(f"xtrabackup created no named pipe in {self.fifo_dir} ({how}), "
                           f"xbcloud put was not started, log: {backup_log}")
         elif xb_rc is None:

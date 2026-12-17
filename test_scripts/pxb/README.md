@@ -971,6 +971,14 @@ export FIFO_S3_BUCKET=my-bucket
 export KEEP_SEAWEEDFS=1         # leave the container running after the tests
 ```
 
+The S3 copy of a backup is deleted only after its download succeeded, so a test that fails after an upload leaves its backups in the bucket. They have timestamped names and nothing reads them later. Between runs the container is only stopped, not removed, so its data directory keeps growing. It is safe to wipe whenever no test is running:
+
+```bash
+docker rm -f seaweedfs && rm -rf ~/seaweedfs/data   # use sudo for rm if the container left root-owned files
+```
+
+The next run then creates a new container with an empty data directory.
+
 **PXB 9.7 prepare workaround (TODO, PXB bug not yet filed):** with PXB 9.7, the suite prepares with `--innodb-open-files=2048` unless `XTRABACKUP_PREPARE_OPEN_FILES` is set. With the default 300, the prepare of an incremental backup with more tablespaces than that (504 with the 500 sysbench tables) deadlocks in redo apply and logs `Trying to open a file for N seconds. Configuration only allows for 300 open files` forever; PXB 8.4.0-8 prepares the same backup fine. Remove the workaround (`PXB97_PREPARE_OPEN_FILES` in the script) once PXB is fixed; to reproduce the bug meanwhile, run with `XTRABACKUP_PREPARE_OPEN_FILES=300`.
 
 For the KMIP tests, the vault types come from `KMIP_CONFIGS` in `test_helper.py` (currently `pykmip`, `fortanix`); Fortanix variants need `FORTANIX_EMAIL` and `FORTANIX_PASSWORD`, as in `inc_backup_load_tests.py`. The bash script also ran a `hashicorp` variant; it is not enabled yet because `kmip_helper.py` cannot start HashiCorp Vault KMIP correctly yet (it runs the Python setup script with `bash` and passes no license).
